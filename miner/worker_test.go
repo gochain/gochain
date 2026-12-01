@@ -368,10 +368,6 @@ func testAdjustInterval(t *testing.T, chainConfig *params.ChainConfig, engine co
 }
 
 func TestMultiSignerMiningClique(t *testing.T) {
-	signerKeys := make([]struct {
-		addr common.Address
-		fn   consensus.SignerFn
-	}, 3)
 	signerAddrs := make([]common.Address, 3)
 	signerMap := make(map[common.Address]consensus.SignerFn, 3)
 	for i := 0; i < 3; i++ {
@@ -381,15 +377,10 @@ func TestMultiSignerMiningClique(t *testing.T) {
 		}
 		addr := crypto.PubkeyToAddress(key.PublicKey)
 		k := key
-		fn := func(account accounts.Account, mimeType string, data []byte) ([]byte, error) {
+		signerAddrs[i] = addr
+		signerMap[addr] = func(account accounts.Account, mimeType string, data []byte) ([]byte, error) {
 			return crypto.Sign(crypto.Keccak256(data), k)
 		}
-		signerKeys[i] = struct {
-			addr common.Address
-			fn   consensus.SignerFn
-		}{addr: addr, fn: fn}
-		signerAddrs[i] = addr
-		signerMap[addr] = fn
 	}
 
 	chainConfig := *params.TestChainConfig

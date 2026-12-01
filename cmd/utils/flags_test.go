@@ -50,4 +50,10 @@ func TestSetMinerSigners(t *testing.T) {
 	if cfg.Etherbase != acc0.Address {
 		t.Fatalf("expected Etherbase to default to first signer %s, got %s", acc0.Address.Hex(), cfg.Etherbase.Hex())
 	}
+
+	for _, bad := range []string{"", " , ", "0x0000000000000000000000000000000000000000", "not-an-address"} {
+		if _, err := parseMinerSigners(ks, bad); err == nil {
+			t.Errorf("expected parseMinerSigners(%q) to fail", bad)
+		}
+	}
 }

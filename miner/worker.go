@@ -442,6 +442,9 @@ func (w *worker) mainLoop() {
 				w.mu.RLock()
 				coinbase := w.coinbase
 				w.mu.RUnlock()
+				if w.current.header.Coinbase != (common.Address{}) {
+					coinbase = w.current.header.Coinbase
+				}
 
 				txs := make(map[common.Address]types.Transactions)
 				for _, ev := range evs {

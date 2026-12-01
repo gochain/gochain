@@ -759,22 +759,22 @@ func setEtherbase(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
 	}
 }
 
-// setMinerSigners parses the comma-separated list of local signer addresses or
+// parseMinerSigners parses a comma-separated list of local signer addresses or
 // keystore indices for multi-signer Clique mining.
-func setMinerSigners(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
-	if !ctx.GlobalIsSet(MinerSignersFlag.Name) {
-		return
-	}
+func parseMinerSigners(ks *keystore.KeyStore, raw string) ([]common.Address, error) {
 	seen := make(map[common.Address]struct{})
 	var signers []common.Address
-	for _, entry := range strings.Split(ctx.GlobalString(MinerSignersFlag.Name), ",") {
+	for _, entry := range strings.Split(raw, ",") {
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
 			continue
 		}
 		account, err := MakeAddress(ks, trimmed)
 		if err != nil {
-			Fatalf("Invalid miner signer %q: %v", trimmed, err)
+			return nil, fmt.Errorf("invalid miner signer %q: %v", trimmed, err)
+		}
+		if account.Address == (common.Address{}) {
+			return nil, fmt.Errorf("invalid miner signer %q: zero address not allowed", trimmed)
 		}
 		if _, dup := seen[account.Address]; dup {
 			continue
@@ -782,8 +782,24 @@ func setMinerSigners(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
 		seen[account.Address] = struct{}{}
 		signers = append(signers, account.Address)
 	}
+	if len(signers) == 0 {
+		return nil, fmt.Errorf("no valid miner signers specified")
+	}
+	return signers, nil
+}
+
+// setMinerSigners parses the comma-separated list of local signer addresses or
+// keystore indices for multi-signer Clique mining.
+func setMinerSigners(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
+	if !ctx.GlobalIsSet(MinerSignersFlag.Name) {
+		return
+	}
+	signers, err := parseMinerSigners(ks, ctx.GlobalString(MinerSignersFlag.Name))
+	if err != nil {
+		Fatalf("Invalid miner signers: %v", err)
+	}
 	cfg.MinerSigners = signers
-	if len(signers) > 0 && cfg.Etherbase == (common.Address{}) {
+	if cfg.Etherbase == (common.Address{}) {
 		cfg.Etherbase = signers[0]
 	}
 }

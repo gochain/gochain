@@ -417,11 +417,24 @@ func TestMultiSignerRotation(t *testing.T) {
 
 func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
 	pool := newTesterAccountPool()
-	signerA := pool.address("A")
-	signerB := pool.address("B")
-	signerC := pool.address("C")
-	signerD := pool.address("D")
-	signerE := pool.address("E")
+	type namedSigner struct {
+		name string
+		addr common.Address
+	}
+	all := []namedSigner{
+		{name: "A", addr: pool.address("A")},
+		{name: "B", addr: pool.address("B")},
+		{name: "C", addr: pool.address("C")},
+		{name: "D", addr: pool.address("D")},
+		{name: "E", addr: pool.address("E")},
+	}
+	// Sort lexicographically so the first two signers are deterministically eligible
+	// at blocks 1 and 2 under CalcDifficulty's address tie-breaker (lastSigned == 0).
+	sort.Slice(all, func(i, j int) bool {
+		return bytes.Compare(all[i].addr[:], all[j].addr[:]) < 0
+	})
+	signerA, signerB := all[0].addr, all[1].addr
+	signerAddrs := []common.Address{all[0].addr, all[1].addr, all[2].addr, all[3].addr, all[4].addr}
 	unauthorized := pool.address("U")
 
 	db := ethdb.NewMemDatabase()
@@ -429,8 +442,8 @@ func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
 		Config:    params.AllCliqueProtocolChanges,
 		Timestamp: 1,
 		ExtraData: ExtraEnsureVanity(nil),
-		Signers:   []common.Address{signerA, signerB, signerC, signerD, signerE},
-		Voters:    []common.Address{signerA, signerB, signerC, signerD, signerE},
+		Signers:   signerAddrs,
+		Voters:    signerAddrs,
 		Signer:    make([]byte, signatureLength),
 	}
 	genesis := gspec.MustCommit(db)
@@ -438,16 +451,16 @@ func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
 	engine := New(&params.CliqueConfig{Period: 1, Epoch: 30000}, db)
 	// Configure 2 authorized local signers plus 1 unauthorized key (should be ignored while authorized ones exist).
 	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
-		signerA:      pool.signFn("A"),
-		signerB:      pool.signFn("B"),
+		signerA:      pool.signFn(all[0].name),
+		signerB:      pool.signFn(all[1].name),
 		unauthorized: pool.signFn("U"),
 	})
 
 	chain := &mockAPIChainReader{headers: []*types.Header{genesis.Header()}}
 
 	// With 5 signers, each signer enters cooldown for n/2 = 2 blocks after signing.
-	// Block 1: both A and B are eligible; one signs.
-	// Block 2: the other local signer is still eligible and signs.
+	// Block 1: both A and B are eligible; A (lowest address) signs.
+	// Block 2: B is still eligible and signs.
 	// Block 3: both A and B signed in blocks 1 and 2 (next eligible blocks are 4 and 5), so Prepare must return ErrIneligibleSigner.
 	signed := make(map[common.Address]bool)
 	for blockNum := uint64(1); blockNum <= 2; blockNum++ {
@@ -489,6 +502,47 @@ func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
 	}
 	if err := engine.Prepare(chain, header3); err != ErrIneligibleSigner {
 		t.Fatalf("block 3: expected ErrIneligibleSigner, got %v", err)
+	}
+
+	// Seal with unset Coinbase while all authorized local signers are in cooldown
+	// should wait on stop and return (nil, nil, nil) instead of an unauthorized error.
+	stopCh := make(chan struct{})
+	close(stopCh)
+	header3Cooldown := &types.Header{
+		Number:     big.NewInt(3),
+		ParentHash: chain.headers[2].Hash(),
+		GasLimit:   chain.headers[2].GasLimit,
+		Difficulty: big.NewInt(3),
+		Time:       big.NewInt(4),
+	}
+	sealed, until, err := engine.Seal(chain, types.NewBlockWithHeader(header3Cooldown), stopCh)
+	if err != nil || sealed != nil || until != nil {
+		t.Fatalf("block 3 cooldown Seal: expected (nil, nil, nil), got (%v, %v, %v)", sealed, until, err)
+	}
+
+	// Seal with an explicit Coinbase not in local signers must fail rather than
+	// silently falling back to another local signer.
+	header1Mismatch := &types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesis.Hash(),
+		GasLimit:   genesis.GasLimit(),
+		Coinbase:   all[2].addr,
+		Difficulty: big.NewInt(3),
+		Time:       big.NewInt(2),
+	}
+	if _, _, err := engine.Seal(chain, types.NewBlockWithHeader(header1Mismatch), make(chan struct{})); err == nil {
+		t.Fatalf("expected Seal to reject block whose Coinbase is not a configured local signer")
+	}
+
+	// Authorize / AuthorizeMulti must ignore nil signing functions.
+	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
+		signerA: nil,
+	})
+	engine.lock.RLock()
+	nilCount := len(engine.signers)
+	engine.lock.RUnlock()
+	if nilCount != 0 {
+		t.Fatalf("expected AuthorizeMulti to ignore nil signer fn, got %d signers", nilCount)
 	}
 
 	// If only unauthorized signers are configured, Prepare should return an authorization error.

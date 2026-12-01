@@ -412,6 +412,9 @@ func (gc *GoChain) StartMining() error {
 // StopMining terminates the miner at the block creation level.
 func (gc *GoChain) StopMining() {
 	gc.miner.Stop()
+	if clique, ok := gc.engine.(*clique.Clique); ok {
+		clique.Authorize(common.Address{}, nil)
+	}
 }
 
 func (gc *GoChain) IsMining() bool      { return gc.miner.Mining() }

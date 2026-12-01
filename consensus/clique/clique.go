@@ -585,7 +585,7 @@ func (c *Clique) Authorize(signer common.Address, signFn consensus.SignerFn) {
 	defer c.lock.Unlock()
 
 	c.signers = make(map[common.Address]consensus.SignerFn)
-	if signer != (common.Address{}) {
+	if signer != (common.Address{}) && signFn != nil {
 		c.signers[signer] = signFn
 	}
 }
@@ -598,7 +598,7 @@ func (c *Clique) AuthorizeMulti(signers map[common.Address]consensus.SignerFn) {
 
 	c.signers = make(map[common.Address]consensus.SignerFn, len(signers))
 	for addr, fn := range signers {
-		if addr != (common.Address{}) {
+		if addr != (common.Address{}) && fn != nil {
 			c.signers[addr] = fn
 		}
 	}
@@ -657,17 +657,18 @@ func (c *Clique) Seal(chain consensus.ChainReader, block *types.Block, stop <-ch
 	// Don't hold the signer fields for the entire sealing procedure
 	c.lock.RLock()
 	var (
-		signer     common.Address
-		signFn     consensus.SignerFn
-		signerList string
+		signer        common.Address
+		signFn        consensus.SignerFn
+		signerList    string
+		anyAuthorized bool
 	)
-	if fn, ok := c.signers[header.Coinbase]; ok {
-		if _, authorized := snap.Signers[header.Coinbase]; authorized {
-			signer, signFn = header.Coinbase, fn
-		}
-	}
-	if signFn == nil {
-		if selected, _, ok := c.selectSignerLocked(snap); ok && selected != (common.Address{}) {
+	if header.Coinbase != (common.Address{}) {
+		signer = header.Coinbase
+		signFn = c.signers[header.Coinbase]
+	} else {
+		selected, _, ok := c.selectSignerLocked(snap)
+		anyAuthorized = ok
+		if ok && selected != (common.Address{}) {
 			signer, signFn = selected, c.signers[selected]
 		} else if len(c.signers) == 1 {
 			for addr, fn := range c.signers {
@@ -678,6 +679,12 @@ func (c *Clique) Seal(chain consensus.ChainReader, block *types.Block, stop <-ch
 		}
 	}
 	c.lock.RUnlock()
+
+	if header.Coinbase == (common.Address{}) && signer == (common.Address{}) && anyAuthorized {
+		log.Info("Signed recently, must wait for others", "number", number)
+		<-stop
+		return nil, nil, nil
+	}
 
 	lastBlockSigned, authorized := snap.Signers[signer]
 	if !authorized {
