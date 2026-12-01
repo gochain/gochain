@@ -7,9 +7,13 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/gochain/gochain/v5/accounts"
 	"github.com/gochain/gochain/v5/common"
+	"github.com/gochain/gochain/v5/consensus"
 	"github.com/gochain/gochain/v5/core"
+	"github.com/gochain/gochain/v5/core/state"
 	"github.com/gochain/gochain/v5/core/types"
+	"github.com/gochain/gochain/v5/crypto"
 	"github.com/gochain/gochain/v5/ethdb"
 	"github.com/gochain/gochain/v5/params"
 )
@@ -318,3 +322,180 @@ func TestAPI_GetVotersAtHashAndStatus(t *testing.T) {
 	}
 }
 
+func (ap *testerAccountPool) signFn(name string) consensus.SignerFn {
+	_ = ap.address(name)
+	key := ap.accounts[name]
+	return func(account accounts.Account, mimeType string, data []byte) ([]byte, error) {
+		return crypto.Sign(crypto.Keccak256(data), key)
+	}
+}
+
+func TestMultiSignerRotation(t *testing.T) {
+	pool := newTesterAccountPool()
+	signerA := pool.address("A")
+	signerB := pool.address("B")
+	signerC := pool.address("C")
+
+	db := ethdb.NewMemDatabase()
+	gspec := &core.Genesis{
+		Config:    params.AllCliqueProtocolChanges,
+		Timestamp: 1,
+		ExtraData: ExtraEnsureVanity(nil),
+		Signers:   []common.Address{signerA, signerB, signerC},
+		Voters:    []common.Address{signerA, signerB, signerC},
+		Signer:    make([]byte, signatureLength),
+	}
+	genesis := gspec.MustCommit(db)
+
+	engine := New(&params.CliqueConfig{Period: 1, Epoch: 30000}, db)
+	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
+		signerA: pool.signFn("A"),
+		signerB: pool.signFn("B"),
+		signerC: pool.signFn("C"),
+	})
+
+	chain := &mockAPIChainReader{headers: []*types.Header{genesis.Header()}}
+	stateDB, err := state.New(genesis.Root(), state.NewDatabase(db))
+	if err != nil {
+		t.Fatalf("failed to create state db: %v", err)
+	}
+
+	counts := make(map[common.Address]int)
+	var prevSigner common.Address
+	for blockNum := uint64(1); blockNum <= 6; blockNum++ {
+		parent := chain.headers[blockNum-1]
+		header := &types.Header{
+			Number:     big.NewInt(int64(blockNum)),
+			ParentHash: parent.Hash(),
+			GasLimit:   parent.GasLimit,
+			Coinbase:   signerA, // Deliberately fixed to verify Prepare updates Coinbase to active signer
+		}
+		if err := engine.Prepare(chain, header); err != nil {
+			t.Fatalf("block %d: Prepare failed: %v", blockNum, err)
+		}
+		// Keep timestamps in the past so VerifyHeader does not reject as ErrFutureBlock.
+		header.Time = big.NewInt(int64(blockNum + 1))
+
+		if header.Difficulty.Uint64() != 3 {
+			t.Fatalf("block %d: expected in-turn difficulty 3, got %d", blockNum, header.Difficulty.Uint64())
+		}
+		if header.Coinbase == prevSigner {
+			t.Fatalf("block %d: signer %s signed consecutive blocks", blockNum, header.Coinbase.Hex())
+		}
+
+		block := engine.Finalize(chain, header, stateDB, nil, nil, true)
+		sealed, _, err := engine.Seal(chain, block, make(chan struct{}))
+		if err != nil {
+			t.Fatalf("block %d: Seal failed: %v", blockNum, err)
+		}
+		if err := engine.VerifyHeader(chain, sealed.Header()); err != nil {
+			t.Fatalf("block %d: VerifyHeader failed: %v", blockNum, err)
+		}
+		author, err := engine.Author(sealed.Header())
+		if err != nil {
+			t.Fatalf("block %d: Author failed: %v", blockNum, err)
+		}
+		if author != sealed.Coinbase() {
+			t.Fatalf("block %d: recovered author %s != coinbase %s", blockNum, author.Hex(), sealed.Coinbase().Hex())
+		}
+		counts[author]++
+		prevSigner = author
+		chain.headers = append(chain.headers, sealed.Header())
+	}
+
+	for _, s := range []common.Address{signerA, signerB, signerC} {
+		if counts[s] != 2 {
+			t.Errorf("signer %s signed %d blocks, want 2", s.Hex(), counts[s])
+		}
+		// AllCliqueProtocolChanges has HafthorBlock=nil, so full BlockReward goes to signer each block.
+		wantBalance := new(big.Int).Mul(BlockReward, big.NewInt(2))
+		if got := stateDB.GetBalance(s); got.Cmp(wantBalance) != 0 {
+			t.Errorf("signer %s balance = %v, want %v", s.Hex(), got, wantBalance)
+		}
+	}
+}
+
+func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
+	pool := newTesterAccountPool()
+	signerA := pool.address("A")
+	signerB := pool.address("B")
+	signerC := pool.address("C")
+	signerD := pool.address("D")
+	signerE := pool.address("E")
+	unauthorized := pool.address("U")
+
+	db := ethdb.NewMemDatabase()
+	gspec := &core.Genesis{
+		Config:    params.AllCliqueProtocolChanges,
+		Timestamp: 1,
+		ExtraData: ExtraEnsureVanity(nil),
+		Signers:   []common.Address{signerA, signerB, signerC, signerD, signerE},
+		Voters:    []common.Address{signerA, signerB, signerC, signerD, signerE},
+		Signer:    make([]byte, signatureLength),
+	}
+	genesis := gspec.MustCommit(db)
+
+	engine := New(&params.CliqueConfig{Period: 1, Epoch: 30000}, db)
+	// Configure 2 authorized local signers plus 1 unauthorized key (should be ignored while authorized ones exist).
+	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
+		signerA:      pool.signFn("A"),
+		signerB:      pool.signFn("B"),
+		unauthorized: pool.signFn("U"),
+	})
+
+	chain := &mockAPIChainReader{headers: []*types.Header{genesis.Header()}}
+
+	// With 5 signers, each signer enters cooldown for n/2 = 2 blocks after signing.
+	// Block 1: both A and B are eligible; one signs.
+	// Block 2: the other local signer is still eligible and signs.
+	// Block 3: both A and B signed in blocks 1 and 2 (next eligible blocks are 4 and 5), so Prepare must return ErrIneligibleSigner.
+	signed := make(map[common.Address]bool)
+	for blockNum := uint64(1); blockNum <= 2; blockNum++ {
+		parent := chain.headers[blockNum-1]
+		header := &types.Header{
+			Number:     big.NewInt(int64(blockNum)),
+			ParentHash: parent.Hash(),
+			UncleHash:  types.EmptyUncleHash,
+			GasLimit:   parent.GasLimit,
+		}
+		if err := engine.Prepare(chain, header); err != nil {
+			t.Fatalf("block %d: unexpected Prepare error: %v", blockNum, err)
+		}
+		header.Time = big.NewInt(int64(blockNum + 1))
+		block := types.NewBlockWithHeader(header)
+		sealed, _, err := engine.Seal(chain, block, make(chan struct{}))
+		if err != nil {
+			t.Fatalf("block %d: Seal failed: %v", blockNum, err)
+		}
+		if err := engine.VerifyHeader(chain, sealed.Header()); err != nil {
+			t.Fatalf("block %d: VerifyHeader failed: %v", blockNum, err)
+		}
+		author, err := engine.Author(sealed.Header())
+		if err != nil {
+			t.Fatalf("block %d: Author failed: %v", blockNum, err)
+		}
+		signed[author] = true
+		chain.headers = append(chain.headers, sealed.Header())
+	}
+	if !signed[signerA] || !signed[signerB] {
+		t.Fatalf("expected both local signers A and B to sign, got %v", signed)
+	}
+
+	// Block 3: both local signers are in cooldown.
+	header3 := &types.Header{
+		Number:     big.NewInt(3),
+		ParentHash: chain.headers[2].Hash(),
+		GasLimit:   chain.headers[2].GasLimit,
+	}
+	if err := engine.Prepare(chain, header3); err != ErrIneligibleSigner {
+		t.Fatalf("block 3: expected ErrIneligibleSigner, got %v", err)
+	}
+
+	// If only unauthorized signers are configured, Prepare should return an authorization error.
+	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
+		unauthorized: pool.signFn("U"),
+	})
+	if err := engine.Prepare(chain, header3); err == nil || err == ErrIneligibleSigner {
+		t.Fatalf("expected unauthorized error, got %v", err)
+	}
+}

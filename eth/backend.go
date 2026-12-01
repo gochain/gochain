@@ -76,6 +76,7 @@ type GoChain struct {
 	miner     *miner.Miner
 	gasPrice  *big.Int // nil for default/dynamic
 	etherbase common.Address
+	signers   []common.Address
 
 	networkId     uint64
 	netRPCService *ethapi.PublicNetAPI
@@ -113,6 +114,15 @@ func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
 	if chainConfig.Clique == nil {
 		return nil, fmt.Errorf("invalid configuration, clique is nil: %v", chainConfig)
 	}
+	etherbase := config.Etherbase
+	var signers []common.Address
+	if len(config.MinerSigners) > 0 {
+		signers = make([]common.Address, len(config.MinerSigners))
+		copy(signers, config.MinerSigners)
+		if etherbase == (common.Address{}) {
+			etherbase = signers[0]
+		}
+	}
 	eth := &GoChain{
 		config:         config,
 		chainDb:        chainDb,
@@ -124,7 +134,8 @@ func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
 		stopDbUpgrade:  stopDbUpgrade,
 		networkId:      config.NetworkId,
 		gasPrice:       config.MinerGasPrice,
-		etherbase:      config.Etherbase,
+		etherbase:      etherbase,
+		signers:        signers,
 		bloomRequests:  make(chan chan *bloombits.Retrieval),
 		bloomIndexer:   NewBloomIndexer(chainDb, params.BloomBitsBlocks),
 	}
@@ -317,12 +328,18 @@ func (gc *GoChain) isLocalBlock(block *types.Block) bool {
 		log.Warn("Failed to retrieve block author", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
 		return false
 	}
-	// Check whether the given address is etherbase.
+	// Check whether the given address is etherbase or one of the configured signers.
 	gc.lock.RLock()
 	etherbase := gc.etherbase
+	signers := gc.signers
 	gc.lock.RUnlock()
 	if author == etherbase {
 		return true
+	}
+	for _, signer := range signers {
+		if author == signer {
+			return true
+		}
 	}
 	// Check whether the given address is specified by `txpool.local`
 	// CLI flag.
@@ -351,6 +368,7 @@ func (gc *GoChain) StartMining() error {
 		// Propagate the initial price point to the transaction pool
 		gc.lock.RLock()
 		price := gc.gasPrice
+		signers := gc.signers
 		gc.lock.RUnlock()
 		gc.txPool.SetGasPrice(price)
 
@@ -361,12 +379,26 @@ func (gc *GoChain) StartMining() error {
 			return fmt.Errorf("etherbase missing: %v", err)
 		}
 		if clique, ok := gc.engine.(*clique.Clique); ok {
-			wallet, err := gc.accountManager.Find(accounts.Account{Address: eb})
-			if wallet == nil || err != nil {
-				log.Error("Etherbase account unavailable locally", "err", err)
-				return fmt.Errorf("signer missing: %v", err)
+			if len(signers) > 0 {
+				signerFns := make(map[common.Address]consensus.SignerFn, len(signers))
+				for _, addr := range signers {
+					wallet, err := gc.accountManager.Find(accounts.Account{Address: addr})
+					if wallet == nil || err != nil {
+						log.Error("Signer account unavailable locally", "address", addr, "err", err)
+						return fmt.Errorf("signer missing (%s): %v", addr.Hex(), err)
+					}
+					signerFns[addr] = wallet.SignData
+				}
+				clique.AuthorizeMulti(signerFns)
+				log.Info("Configured multi-signer Clique mining", "count", len(signerFns))
+			} else {
+				wallet, err := gc.accountManager.Find(accounts.Account{Address: eb})
+				if wallet == nil || err != nil {
+					log.Error("Etherbase account unavailable locally", "err", err)
+					return fmt.Errorf("signer missing: %v", err)
+				}
+				clique.Authorize(eb, wallet.SignData)
 			}
-			clique.Authorize(eb, wallet.SignData)
 		}
 		// If mining is started, we can disable the transaction rejection mechanism
 		// introduced to speed sync times.

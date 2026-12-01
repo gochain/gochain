@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gochain/gochain/v5/accounts"
 	"github.com/gochain/gochain/v5/common"
 	"github.com/gochain/gochain/v5/consensus"
 	"github.com/gochain/gochain/v5/consensus/clique"
@@ -363,5 +364,141 @@ func testAdjustInterval(t *testing.T, chainConfig *params.ChainConfig, engine co
 	case <-progress:
 	case <-time.NewTimer(time.Second).C:
 		t.Error("interval reset timeout")
+	}
+}
+
+func TestMultiSignerMiningClique(t *testing.T) {
+	signerKeys := make([]struct {
+		addr common.Address
+		fn   consensus.SignerFn
+	}, 3)
+	signerAddrs := make([]common.Address, 3)
+	signerMap := make(map[common.Address]consensus.SignerFn, 3)
+	for i := 0; i < 3; i++ {
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatalf("failed to generate key %d: %v", i, err)
+		}
+		addr := crypto.PubkeyToAddress(key.PublicKey)
+		k := key
+		fn := func(account accounts.Account, mimeType string, data []byte) ([]byte, error) {
+			return crypto.Sign(crypto.Keccak256(data), k)
+		}
+		signerKeys[i] = struct {
+			addr common.Address
+			fn   consensus.SignerFn
+		}{addr: addr, fn: fn}
+		signerAddrs[i] = addr
+		signerMap[addr] = fn
+	}
+
+	chainConfig := *params.TestChainConfig
+	chainConfig.Clique = &params.CliqueConfig{
+		Period: 1,
+		Epoch:  30000,
+	}
+
+	genesisSpec := core.Genesis{
+		Config:    &chainConfig,
+		Timestamp: uint64(time.Now().Unix() - 10),
+		Alloc:     core.GenesisAlloc{testBankAddress: {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))}},
+		Signers:   signerAddrs,
+		Voters:    signerAddrs,
+		Signer:    make([]byte, 65),
+		ExtraData: make([]byte, 32),
+	}
+
+	minerDB := ethdb.NewMemDatabase()
+	genesisSpec.MustCommit(minerDB)
+	minerEngine := clique.New(chainConfig.Clique, minerDB)
+	minerEngine.AuthorizeMulti(signerMap)
+
+	minerChain, err := core.NewBlockChain(minerDB, nil, &chainConfig, minerEngine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create miner blockchain: %v", err)
+	}
+	defer minerChain.Stop()
+
+	txpool := core.NewTxPool(testTxPoolConfig, &chainConfig, minerChain)
+	defer txpool.Stop()
+
+	// Add gas-paying transactions so transaction fee beneficiary must match Author(header).
+	for nonce := uint64(0); nonce < 3; nonce++ {
+		tx, err := types.SignTx(
+			types.NewTransaction(nonce, testUserAddress, big.NewInt(1000), params.TxGas, big.NewInt(1000), nil),
+			types.HomesteadSigner{},
+			testBankKey,
+		)
+		if err != nil {
+			t.Fatalf("failed to sign tx %d: %v", nonce, err)
+		}
+		if err := txpool.AddLocal(tx); err != nil {
+			t.Fatalf("failed to add tx %d: %v", nonce, err)
+		}
+	}
+
+	backend := &testWorkerBackend{
+		db:     minerDB,
+		chain:  minerChain,
+		txPool: txpool,
+	}
+	w := newWorker(&chainConfig, minerEngine, backend, new(core.InterfaceFeed), time.Second, params.GenesisGasLimit, params.GenesisGasLimit, nil)
+	defer w.close()
+	w.setEtherbase(signerAddrs[0])
+	w.start()
+
+	deadline := time.After(15 * time.Second)
+	for minerChain.CurrentBlock().NumberU64() < 3 {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for 3 multi-signer blocks; current height = %d", minerChain.CurrentBlock().NumberU64())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	w.stop()
+
+	// Verify all 3 mined blocks independently on a fresh verifying blockchain.
+	verifyDB := ethdb.NewMemDatabase()
+	genesisSpec.MustCommit(verifyDB)
+	verifyEngine := clique.New(chainConfig.Clique, verifyDB)
+	verifyChain, err := core.NewBlockChain(verifyDB, nil, &chainConfig, verifyEngine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create verify blockchain: %v", err)
+	}
+	defer verifyChain.Stop()
+
+	blocks := make([]*types.Block, 3)
+	seenSigners := make(map[common.Address]int)
+	for i := uint64(1); i <= 3; i++ {
+		blk := minerChain.GetBlockByNumber(i)
+		if blk == nil {
+			t.Fatalf("missing block %d", i)
+		}
+		blocks[i-1] = blk
+		author, err := verifyEngine.Author(blk.Header())
+		if err != nil {
+			t.Fatalf("block %d: failed to recover author: %v", i, err)
+		}
+		if author != blk.Coinbase() {
+			t.Fatalf("block %d: author %s != coinbase %s", i, author.Hex(), blk.Coinbase().Hex())
+		}
+		seenSigners[author]++
+	}
+
+	if _, err := verifyChain.InsertChain(blocks); err != nil {
+		t.Fatalf("independent verification failed (state root or consensus mismatch): %v", err)
+	}
+
+	if len(seenSigners) != 3 {
+		t.Fatalf("expected all 3 signers to mine 1 block each, got distribution: %v", seenSigners)
+	}
+	stateDB, err := verifyChain.State()
+	if err != nil {
+		t.Fatalf("failed to read verified state: %v", err)
+	}
+	for _, addr := range signerAddrs {
+		if bal := stateDB.GetBalance(addr); bal.Cmp(clique.BlockReward) < 0 {
+			t.Errorf("signer %s balance %v < BlockReward %v", addr.Hex(), bal, clique.BlockReward)
+		}
 	}
 }

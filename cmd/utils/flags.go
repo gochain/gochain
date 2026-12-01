@@ -292,6 +292,10 @@ var (
 		Usage: "Public address for block mining rewards (default = first account, deprecated, use --miner.etherbase)",
 		Value: "0",
 	}
+	MinerSignersFlag = cli.StringFlag{
+		Name:  "miner.signers",
+		Usage: "Comma separated list of signer addresses or keystore indices for multi-signer Clique mining",
+	}
 	MinerExtraDataFlag = cli.StringFlag{
 		Name:  "miner.extradata",
 		Usage: "Block extra data set by the miner (default = client version)",
@@ -755,6 +759,35 @@ func setEtherbase(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
 	}
 }
 
+// setMinerSigners parses the comma-separated list of local signer addresses or
+// keystore indices for multi-signer Clique mining.
+func setMinerSigners(ctx *cli.Context, ks *keystore.KeyStore, cfg *eth.Config) {
+	if !ctx.GlobalIsSet(MinerSignersFlag.Name) {
+		return
+	}
+	seen := make(map[common.Address]struct{})
+	var signers []common.Address
+	for _, entry := range strings.Split(ctx.GlobalString(MinerSignersFlag.Name), ",") {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		account, err := MakeAddress(ks, trimmed)
+		if err != nil {
+			Fatalf("Invalid miner signer %q: %v", trimmed, err)
+		}
+		if _, dup := seen[account.Address]; dup {
+			continue
+		}
+		seen[account.Address] = struct{}{}
+		signers = append(signers, account.Address)
+	}
+	cfg.MinerSigners = signers
+	if len(signers) > 0 && cfg.Etherbase == (common.Address{}) {
+		cfg.Etherbase = signers[0]
+	}
+}
+
 // MakePasswordList reads password lines from the file specified by the global --password flag.
 func MakePasswordList(ctx *cli.Context) []string {
 	path := ctx.GlobalString(PasswordFileFlag.Name)
@@ -960,6 +993,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 
 	ks := stack.AccountManager().Backends(keystore.KeyStoreType)[0].(*keystore.KeyStore)
 	setEtherbase(ctx, ks, cfg)
+	setMinerSigners(ctx, ks, cfg)
 	setGPO(ctx, &cfg.GPO)
 	setTxPool(ctx, &cfg.TxPool)
 
