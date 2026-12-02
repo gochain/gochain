@@ -333,7 +333,7 @@ var (
 	// Logging and debug settings
 	NetStatsURLFlag = cli.StringFlag{
 		Name:  "netstats",
-		Usage: "Reporting URL of a netstats service (nodename:secret@host:port)",
+		Usage: "Reporting URL of a netstats service (nodename[,nodename2,...]:secret@host:port)",
 	}
 	MetricsEnabledFlag = cli.BoolFlag{
 		Name:  metrics.MetricsEnabledFlag,
