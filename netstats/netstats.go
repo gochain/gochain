@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opencensus.io/trace"
@@ -60,19 +61,32 @@ type blockChain interface {
 	UnsubscribeChainHeadEvent(chan<- core.ChainHeadEvent)
 }
 
-// Service implements an GoChain netstats reporting daemon that pushes local
-// chain statistics up to a monitoring server.
+// Service implements a GoChain netstats reporting daemon that pushes local
+// chain statistics up to a monitoring server. When multiple comma-separated
+// node names are configured, a dedicated reporter connection is maintained for
+// each name.
 type Service struct {
 	server *p2p.Server      // Peer-to-peer server to retrieve networking infos
 	eth    *eth.GoChain     // Full GoChain service if monitoring a full node
 	engine consensus.Engine // Consensus engine to retrieve variadic block fields
 
-	node string // Name of the node to display on the monitoring page
-	pass string // Password to authorize access to the monitoring page
-	host string // Remote address of the monitoring service
+	nodes []string // Names of the nodes to display on the monitoring page
+	pass  string   // Password to authorize access to the monitoring page
+	host  string   // Remote address of the monitoring service
 
-	pongCh chan struct{} // Pong notifications are fed into this channel
-	histCh chan []uint64 // History request block numbers are fed into this channel
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+// reporter manages a single netstats WebSocket session for one reported node name.
+type reporter struct {
+	service *Service
+	node    string
+
+	headCh chan *types.Block
+	txCh   chan struct{}
+	pongCh chan struct{}
+	histCh chan []uint64
 }
 
 type Config struct {
@@ -81,12 +95,38 @@ type Config struct {
 	URL    string `toml:",omitempty"`
 }
 
-// ParseConfig parses the netstats flag. It has the form "nodename:secret@host:port".
+// parseNodeNames splits a comma-separated netstats name list into unique,
+// trimmed node names while preserving order. An empty input preserves the
+// legacy unnamed-node form ([]string{""}).
+func parseNodeNames(raw string) []string {
+	if raw == "" {
+		return []string{""}
+	}
+	seen := make(map[string]struct{})
+	var names []string
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// ParseConfig parses the netstats flag. It has the form "nodename[,nodename2,...]:secret@host:port".
 func ParseConfig(flag string) (Config, error) {
 	re := regexp.MustCompile("([^:@]*)(:([^@]*))?@(.+)")
 	parts := re.FindStringSubmatch(flag)
 	if len(parts) != 5 {
-		return Config{}, fmt.Errorf("invalid netstats flag: \"%s\", should be nodename:secret@host:port", flag)
+		return Config{}, fmt.Errorf("invalid netstats flag: \"%s\", should be nodename[,nodename2,...]:secret@host:port", flag)
+	}
+	if parts[1] != "" && len(parseNodeNames(parts[1])) == 0 {
+		return Config{}, fmt.Errorf("invalid netstats flag: \"%s\" contains no valid node names", flag)
 	}
 	return Config{
 		Name:   parts[1],
@@ -102,14 +142,28 @@ func New(cfg Config, ethServ *eth.GoChain) *Service {
 	if ethServ != nil {
 		engine = ethServ.Engine()
 	}
+	nodes := parseNodeNames(cfg.Name)
+	if len(nodes) == 0 {
+		nodes = []string{""}
+	}
 	return &Service{
 		eth:    ethServ,
 		engine: engine,
-		node:   cfg.Name,
+		nodes:  nodes,
 		pass:   cfg.Secret,
 		host:   cfg.URL,
-		pongCh: make(chan struct{}),
-		histCh: make(chan []uint64, 1),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (s *Service) newReporter(name string) *reporter {
+	return &reporter{
+		service: s,
+		node:    name,
+		headCh:  make(chan *types.Block, 1),
+		txCh:    make(chan struct{}, 1),
+		pongCh:  make(chan struct{}),
+		histCh:  make(chan []uint64, 1),
 	}
 }
 
@@ -124,33 +178,51 @@ func (s *Service) APIs() []rpc.API { return nil }
 // Start implements node.Service, starting up the monitoring and reporting daemon.
 func (s *Service) Start(server *p2p.Server) error {
 	s.server = server
-	go s.loop()
 
-	log.Info("Stats daemon started")
+	reporters := make([]*reporter, len(s.nodes))
+	for i, name := range s.nodes {
+		reporters[i] = s.newReporter(name)
+	}
+
+	quitCh := s.fanOutEvents(reporters)
+	urls := s.resolveURLs()
+	for _, r := range reporters {
+		go r.loop(urls, quitCh)
+	}
+
+	log.Info("Stats daemon started", "nodes", s.nodes)
 	return nil
 }
 
 // Stop implements node.Service, terminating the monitoring and reporting daemon.
 func (s *Service) Stop() error {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
 	log.Info("Stats daemon stopped")
 	return nil
 }
 
-// loop keeps trying to connect to the netstats server, reporting chain events
-// until termination.
-func (s *Service) loop() {
-	// Subscribe to chain events to execute updates on
+func (s *Service) resolveURLs() []string {
+	// Resolve the URL, defaulting to TLS, but falling back to none too
+	path := fmt.Sprintf("%s/api", s.host)
+	if !strings.Contains(path, "://") { // url.Parse and url.IsAbs is unsuitable (https://github.com/golang/go/issues/19779)
+		return []string{"wss://" + path, "ws://" + path}
+	}
+	return []string{path}
+}
+
+// fanOutEvents subscribes once to blockchain head and txpool events and fans
+// them out non-blockingly to each reporter. The returned channel is closed when
+// the service stops or either subscription terminates.
+func (s *Service) fanOutEvents(reporters []*reporter) <-chan struct{} {
 	var blockchain blockChain = s.eth.BlockChain()
 	var txpool txPool = s.eth.TxPool()
 
-	// Start a goroutine that exhausts the subscriptions to avoid events piling up
-	var (
-		chainHeadCh = make(chan core.ChainHeadEvent, 1)
-		txEventCh   = make(chan core.NewTxsEvent, 1)
-		quitCh      = make(chan struct{})
-		headCh      = make(chan *types.Block, 1)
-		txCh        = make(chan struct{}, 1)
-	)
+	chainHeadCh := make(chan core.ChainHeadEvent, 1)
+	txEventCh := make(chan core.NewTxsEvent, 1)
+	quitCh := make(chan struct{})
+
 	blockchain.SubscribeChainHeadEvent(chainHeadCh, "netstats.Service")
 	txpool.SubscribeNewTxsEvent(txEventCh, "netstats.Service")
 	go func() {
@@ -161,14 +233,19 @@ func (s *Service) loop() {
 		var lastTx mclock.AbsTime
 		for {
 			select {
+			case <-s.stopCh:
+				return
+
 			// Notify of chain head events.
 			case head, ok := <-chainHeadCh:
 				if !ok {
 					return
 				}
-				select {
-				case headCh <- head.Block:
-				default:
+				for _, r := range reporters {
+					select {
+					case r.headCh <- head.Block:
+					default:
+					}
 				}
 
 			// Notify of new transaction events, but drop if too frequent
@@ -181,23 +258,29 @@ func (s *Service) loop() {
 				}
 				lastTx = mclock.Now()
 
-				select {
-				case txCh <- struct{}{}:
-				default:
+				for _, r := range reporters {
+					select {
+					case r.txCh <- struct{}{}:
+					default:
+					}
 				}
 			}
 		}
 	}()
-	// Resolve the URL, defaulting to TLS, but falling back to none too
-	path := fmt.Sprintf("%s/api", s.host)
-	urls := []string{path}
+	return quitCh
+}
 
-	if !strings.Contains(path, "://") { // url.Parse and url.IsAbs is unsuitable (https://github.com/golang/go/issues/19779)
-		urls = []string{"wss://" + path, "ws://" + path}
-	}
+// loop keeps trying to connect to the netstats server for this reporter name,
+// reporting chain events until termination.
+func (r *reporter) loop(urls []string, quitCh <-chan struct{}) {
 	// Loop reporting until termination
 	for {
-		conn := s.connect(urls)
+		select {
+		case <-quitCh:
+			return
+		default:
+		}
+		conn := r.connect(urls)
 		if conn == nil {
 			select {
 			case <-quitCh:
@@ -206,10 +289,16 @@ func (s *Service) loop() {
 			}
 			continue
 		}
+		select {
+		case <-quitCh:
+			conn.Close()
+			return
+		default:
+		}
 		// Respond to specific requests.
-		go s.readLoop(conn)
+		go r.readLoop(conn)
 		// Scheduled and triggered reports.
-		s.reportLoop(conn, quitCh, txCh, headCh)
+		r.reportLoop(conn, quitCh)
 		select {
 		case <-quitCh:
 			return
@@ -219,7 +308,7 @@ func (s *Service) loop() {
 }
 
 // connect establishes a websocket connection to the server on any supported URL, or returns nil if unable.
-func (s *Service) connect(urls []string) *websocket.Conn {
+func (r *reporter) connect(urls []string) *websocket.Conn {
 	var (
 		conf *websocket.Config
 		conn *websocket.Conn
@@ -235,15 +324,17 @@ func (s *Service) connect(urls []string) *websocket.Conn {
 		}
 	}
 	if err != nil {
-		log.Warn("Stats server unreachable", "err", err)
+		log.Warn("Stats server unreachable", "node", r.node, "err", err)
 		return nil
 	}
 	// Authenticate the client with the server
-	if err = s.login(conn); err != nil {
-		log.Warn("Stats login failed", "err", err)
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err = r.login(conn); err != nil {
+		log.Warn("Stats login failed", "node", r.node, "err", err)
 		conn.Close()
 		return nil
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn
 }
 
@@ -251,36 +342,36 @@ func (s *Service) connect(urls []string) *websocket.Conn {
 // from the network socket. If any of them match an active request, it forwards
 // it, if they themselves are requests it initiates a reply, and lastly it drops
 // unknown packets.
-func (s *Service) readLoop(conn *websocket.Conn) {
-	// If the read loop exists, close the connection
+func (r *reporter) readLoop(conn *websocket.Conn) {
+	// If the read loop exits, close the connection
 	defer conn.Close()
 
 	for {
 		// Retrieve the next generic network packet and bail out on error
 		var msg map[string][]interface{}
 		if err := websocket.JSON.Receive(conn, &msg); err != nil {
-			log.Warn("Failed to decode stats server message", "err", err)
+			log.Warn("Failed to decode stats server message", "node", r.node, "err", err)
 			return
 		}
-		log.Trace("Received message from stats server", "msg", msg)
+		log.Trace("Received message from stats server", "node", r.node, "msg", msg)
 		if len(msg["emit"]) == 0 {
-			log.Warn("Stats server sent non-broadcast", "msg", msg)
+			log.Warn("Stats server sent non-broadcast", "node", r.node, "msg", msg)
 			return
 		}
 		command, ok := msg["emit"][0].(string)
 		if !ok {
-			log.Warn("Invalid stats server message type", "type", msg["emit"][0])
+			log.Warn("Invalid stats server message type", "node", r.node, "type", msg["emit"][0])
 			return
 		}
 		// If the message is a ping reply, deliver (someone must be listening!)
 		if len(msg["emit"]) == 2 && command == "node-pong" {
 			select {
-			case s.pongCh <- struct{}{}:
+			case r.pongCh <- struct{}{}:
 				// Pong delivered, continue listening
 				continue
 			default:
 				// Ping routine dead, abort
-				log.Warn("Stats server pinger seems to have died")
+				log.Warn("Stats server pinger seems to have died", "node", r.node)
 				return
 			}
 		}
@@ -289,13 +380,16 @@ func (s *Service) readLoop(conn *websocket.Conn) {
 			// Make sure the request is valid and doesn't crash us
 			request, ok := msg["emit"][1].(map[string]interface{})
 			if !ok {
-				log.Warn("Invalid stats history request", "msg", msg["emit"][1])
-				s.histCh <- nil
+				log.Warn("Invalid stats history request", "node", r.node, "msg", msg["emit"][1])
+				select {
+				case r.histCh <- nil:
+				default:
+				}
 				continue // Netstats sometime sends invalid history requests, ignore those
 			}
 			list, ok := request["list"].([]interface{})
 			if !ok {
-				log.Warn("Invalid stats history block list", "list", request["list"])
+				log.Warn("Invalid stats history block list", "node", r.node, "list", request["list"])
 				return
 			}
 			// Convert the block number list to an integer list
@@ -303,29 +397,29 @@ func (s *Service) readLoop(conn *websocket.Conn) {
 			for i, num := range list {
 				n, ok := num.(float64)
 				if !ok {
-					log.Warn("Invalid stats history block number", "number", num)
+					log.Warn("Invalid stats history block number", "node", r.node, "number", num)
 					return
 				}
 				numbers[i] = uint64(n)
 			}
 			select {
-			case s.histCh <- numbers:
+			case r.histCh <- numbers:
 				continue
 			default:
 			}
 		}
 		// Report anything else and continue
-		log.Info("Unknown stats message", "msg", msg)
+		log.Info("Unknown stats message", "node", r.node, "msg", msg)
 	}
 }
 
 // reportLoop sends status updates until the connection breaks.
-func (s *Service) reportLoop(conn *websocket.Conn, quitCh, txCh <-chan struct{}, headCh <-chan *types.Block) {
+func (r *reporter) reportLoop(conn *websocket.Conn, quitCh <-chan struct{}) {
 	defer conn.Close()
 
 	// Send the initial stats so our node looks decent from the get go
-	if err := s.report(context.Background(), conn); err != nil {
-		log.Warn("Initial stats report failed", "err", err)
+	if err := r.report(context.Background(), conn, quitCh); err != nil {
+		log.Warn("Initial stats report failed", "node", r.node, "err", err)
 		return
 	}
 
@@ -340,29 +434,31 @@ func (s *Service) reportLoop(conn *websocket.Conn, quitCh, txCh <-chan struct{},
 
 		case <-fullReport.C:
 			ctx, span := trace.StartSpan(context.Background(), "Service.reportLoop-fullReport")
-			if err = s.report(ctx, conn); err != nil {
-				log.Warn("Full stats report failed", "err", err)
+			if err = r.report(ctx, conn, quitCh); err != nil {
+				log.Warn("Full stats report failed", "node", r.node, "err", err)
 			}
 			span.End()
-		case list := <-s.histCh:
+		case list := <-r.histCh:
 			ctx, span := trace.StartSpan(context.Background(), "Service.reportLoop-histCh")
-			if err = s.reportHistory(ctx, conn, list); err != nil {
-				log.Warn("Requested history report failed", "err", err)
+			if err = r.reportHistory(ctx, conn, list); err != nil {
+				log.Warn("Requested history report failed", "node", r.node, "err", err)
 			}
 			span.End()
-		case head := <-headCh:
+		case head := <-r.headCh:
 			ctx, span := trace.StartSpan(context.Background(), "Service.reportLoop-headCh")
-			if err = s.reportBlock(ctx, conn, head); err != nil {
-				log.Warn("Block stats report failed", "err", err)
+			if err = r.reportBlock(ctx, conn, head); err != nil {
+				log.Warn("Block stats report failed", "node", r.node, "err", err)
 			}
-			if err = s.reportPending(ctx, conn); err != nil {
-				log.Warn("Post-block transaction stats report failed", "err", err)
+			if err == nil {
+				if err = r.reportPending(ctx, conn); err != nil {
+					log.Warn("Post-block transaction stats report failed", "node", r.node, "err", err)
+				}
 			}
 			span.End()
-		case <-txCh:
+		case <-r.txCh:
 			ctx, span := trace.StartSpan(context.Background(), "Service.reportLoop-txCh")
-			if err = s.reportPending(ctx, conn); err != nil {
-				log.Warn("Transaction stats report failed", "err", err)
+			if err = r.reportPending(ctx, conn); err != nil {
+				log.Warn("Transaction stats report failed", "node", r.node, "err", err)
 			}
 			span.End()
 		}
@@ -392,9 +488,9 @@ type authMsg struct {
 }
 
 // login tries to authorize the client at the remote server.
-func (s *Service) login(conn *websocket.Conn) error {
+func (r *reporter) login(conn *websocket.Conn) error {
 	// Construct and send the login authentication
-	infos := s.server.NodeInfo()
+	infos := r.service.server.NodeInfo()
 
 	var network, protocol string
 	if info := infos.Protocols["eth"]; info != nil {
@@ -402,9 +498,9 @@ func (s *Service) login(conn *websocket.Conn) error {
 		protocol = fmt.Sprintf("eth/%d", eth.ProtocolVersions[0])
 	}
 	auth := &authMsg{
-		Id: s.node,
+		Id: r.node,
 		Info: nodeInfo{
-			Name:     s.node,
+			Name:     r.node,
 			Node:     infos.Name,
 			Port:     infos.Ports.Listener,
 			Network:  network,
@@ -415,7 +511,7 @@ func (s *Service) login(conn *websocket.Conn) error {
 			Client:   "0.1.1",
 			History:  true,
 		},
-		Secret: s.pass,
+		Secret: r.service.pass,
 	}
 	login := map[string][]interface{}{
 		"emit": {"hello", auth},
@@ -434,20 +530,20 @@ func (s *Service) login(conn *websocket.Conn) error {
 // report collects all possible data to report and send it to the stats server.
 // This should only be used on reconnects or rarely to avoid overloading the
 // server. Use the individual methods for reporting subscribed events.
-func (s *Service) report(ctx context.Context, conn *websocket.Conn) error {
+func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-chan struct{}) error {
 	ctx, span := trace.StartSpan(ctx, "Service.report")
 	defer span.End()
 
-	if err := s.reportLatency(ctx, conn); err != nil {
+	if err := r.reportLatency(ctx, conn, quitCh); err != nil {
 		return err
 	}
-	if err := s.reportBlock(ctx, conn, nil); err != nil {
+	if err := r.reportBlock(ctx, conn, nil); err != nil {
 		return err
 	}
-	if err := s.reportPending(ctx, conn); err != nil {
+	if err := r.reportPending(ctx, conn); err != nil {
 		return err
 	}
-	if err := s.reportStats(ctx, conn); err != nil {
+	if err := r.reportStats(ctx, conn); err != nil {
 		return err
 	}
 	return nil
@@ -455,7 +551,7 @@ func (s *Service) report(ctx context.Context, conn *websocket.Conn) error {
 
 // reportLatency sends a ping request to the server, measures the RTT time and
 // finally sends a latency update.
-func (s *Service) reportLatency(ctx context.Context, conn *websocket.Conn) error {
+func (r *reporter) reportLatency(ctx context.Context, conn *websocket.Conn, quitCh <-chan struct{}) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportLatency")
 	defer span.End()
 
@@ -464,7 +560,7 @@ func (s *Service) reportLatency(ctx context.Context, conn *websocket.Conn) error
 
 	ping := map[string][]interface{}{
 		"emit": {"node-ping", map[string]string{
-			"id":         s.node,
+			"id":         r.node,
 			"clientTime": start.String(),
 		}},
 	}
@@ -473,8 +569,10 @@ func (s *Service) reportLatency(ctx context.Context, conn *websocket.Conn) error
 	}
 	// Wait for the pong request to arrive back
 	select {
-	case <-s.pongCh:
+	case <-r.pongCh:
 		// Pong delivered, report the latency
+	case <-quitCh:
+		return errors.New("stats service stopped")
 	case <-time.After(5 * time.Second):
 		// Ping timeout, abort
 		return errors.New("ping timed out")
@@ -482,11 +580,11 @@ func (s *Service) reportLatency(ctx context.Context, conn *websocket.Conn) error
 	latency := strconv.Itoa(int((time.Since(start) / time.Duration(2)).Nanoseconds() / 1000000))
 
 	// Send back the measured latency
-	log.Trace("Sending measured latency to netstats", "latency", latency)
+	log.Trace("Sending measured latency to netstats", "node", r.node, "latency", latency)
 
 	stats := map[string][]interface{}{
 		"emit": {"latency", map[string]string{
-			"id":      s.node,
+			"id":      r.node,
 			"latency": latency,
 		}},
 	}
@@ -527,19 +625,19 @@ func (s uncleStats) MarshalJSON() ([]byte, error) {
 	return []byte("[]"), nil
 }
 
-// reportBlock retrieves the current chain head and repors it to the stats server.
-func (s *Service) reportBlock(ctx context.Context, conn *websocket.Conn, block *types.Block) error {
+// reportBlock retrieves the current chain head and reports it to the stats server.
+func (r *reporter) reportBlock(ctx context.Context, conn *websocket.Conn, block *types.Block) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportBlock")
 	defer span.End()
 
 	// Gather the block details from the header or block chain
-	details := s.assembleBlockStats(ctx, block)
+	details := r.service.assembleBlockStats(ctx, block)
 
 	// Assemble the block report and send it to the server
-	log.Trace("Sending new block to netstats", "number", details.Number, "hash", details.Hash)
+	log.Trace("Sending new block to netstats", "node", r.node, "number", details.Number, "hash", details.Hash)
 
 	stats := map[string]interface{}{
-		"id":    s.node,
+		"id":    r.node,
 		"block": details,
 	}
 	report := map[string][]interface{}{
@@ -591,7 +689,7 @@ func (s *Service) assembleBlockStats(ctx context.Context, block *types.Block) *b
 
 // reportHistory retrieves the most recent batch of blocks and reports it to the
 // stats server.
-func (s *Service) reportHistory(ctx context.Context, conn *websocket.Conn, list []uint64) error {
+func (r *reporter) reportHistory(ctx context.Context, conn *websocket.Conn, list []uint64) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportHistory")
 	defer span.End()
 
@@ -602,7 +700,7 @@ func (s *Service) reportHistory(ctx context.Context, conn *websocket.Conn, list 
 		indexes = append(indexes, list...)
 	} else {
 		// No indexes requested, send back the top ones
-		head := s.eth.BlockChain().CurrentHeader().Number.Int64()
+		head := r.service.eth.BlockChain().CurrentHeader().Number.Int64()
 		start := head - historyUpdateRange + 1
 		if start < 0 {
 			start = 0
@@ -615,10 +713,10 @@ func (s *Service) reportHistory(ctx context.Context, conn *websocket.Conn, list 
 	history := make([]*blockStats, len(indexes))
 	for i, number := range indexes {
 		// Retrieve the next block if it's known to us
-		block := s.eth.BlockChain().GetBlockByNumber(number)
+		block := r.service.eth.BlockChain().GetBlockByNumber(number)
 		// If we do have the block, add to the history and continue
 		if block != nil {
-			history[len(history)-1-i] = s.assembleBlockStats(ctx, block)
+			history[len(history)-1-i] = r.service.assembleBlockStats(ctx, block)
 			continue
 		}
 		// Ran out of blocks, cut the report short and send
@@ -627,12 +725,12 @@ func (s *Service) reportHistory(ctx context.Context, conn *websocket.Conn, list 
 	}
 	// Assemble the history report and send it to the server
 	if len(history) > 0 {
-		log.Trace("Sending historical blocks to netstats", "first", history[0].Number, "last", history[len(history)-1].Number)
+		log.Trace("Sending historical blocks to netstats", "node", r.node, "first", history[0].Number, "last", history[len(history)-1].Number)
 	} else {
-		log.Trace("No history to send to stats server")
+		log.Trace("No history to send to stats server", "node", r.node)
 	}
 	stats := map[string]interface{}{
-		"id":      s.node,
+		"id":      r.node,
 		"history": history,
 	}
 	report := map[string][]interface{}{
@@ -648,17 +746,17 @@ type pendStats struct {
 
 // reportPending retrieves the current number of pending transactions and reports
 // it to the stats server.
-func (s *Service) reportPending(ctx context.Context, conn *websocket.Conn) error {
+func (r *reporter) reportPending(ctx context.Context, conn *websocket.Conn) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportPending")
 	defer span.End()
 
 	// Retrieve the pending count from the local blockchain
-	pending, _ := s.eth.TxPool().Stats()
+	pending, _ := r.service.eth.TxPool().Stats()
 	// Assemble the transaction stats and send it to the server
-	log.Trace("Sending pending transactions to netstats", "count", pending)
+	log.Trace("Sending pending transactions to netstats", "node", r.node, "count", pending)
 
 	stats := map[string]interface{}{
-		"id": s.node,
+		"id": r.node,
 		"stats": &pendStats{
 			Pending: pending,
 		},
@@ -680,31 +778,31 @@ type nodeStats struct {
 	Uptime   int  `json:"uptime"`
 }
 
-// reportPending retrieves various stats about the node at the networking and
+// reportStats retrieves various stats about the node at the networking and
 // mining layer and reports it to the stats server.
-func (s *Service) reportStats(ctx context.Context, conn *websocket.Conn) error {
+func (r *reporter) reportStats(ctx context.Context, conn *websocket.Conn) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportStats")
 	defer span.End()
 
 	// Gather the syncing and mining infos from the local miner instance
-	mining := s.eth.Miner().Mining()
+	mining := r.service.eth.Miner().Mining()
 
-	sync := s.eth.Downloader().Progress()
-	syncing := s.eth.BlockChain().CurrentHeader().Number.Uint64() >= sync.HighestBlock
+	sync := r.service.eth.Downloader().Progress()
+	syncing := r.service.eth.BlockChain().CurrentHeader().Number.Uint64() >= sync.HighestBlock
 
 	var gasprice int
-	if price, err := s.eth.ApiBackend.SuggestPrice(ctx); err == nil && price != nil {
+	if price, err := r.service.eth.ApiBackend.SuggestPrice(ctx); err == nil && price != nil {
 		gasprice = int(price.Uint64())
 	}
 	// Assemble the node stats and send it to the server
-	log.Trace("Sending node details to netstats")
+	log.Trace("Sending node details to netstats", "node", r.node)
 
 	stats := map[string]interface{}{
-		"id": s.node,
+		"id": r.node,
 		"stats": &nodeStats{
 			Active:   true,
 			Mining:   mining,
-			Peers:    s.server.PeerCount(),
+			Peers:    r.service.server.PeerCount(),
 			GasPrice: gasprice,
 			Syncing:  syncing,
 			Uptime:   100,
