@@ -17,7 +17,7 @@ RUN cd $D && make all && mkdir -p /tmp/gochain && cp $D/bin/* /tmp/gochain/
 FROM debian:trixie
 
 # RUN apk add --no-cache ca-certificates
-RUN apt-get update && apt-get install -y git
+RUN apt-get update && apt-get install -y ca-certificates git && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /tmp/gochain/* /usr/local/bin/
 EXPOSE 6060 8545 8546 30303 30303/udp 30304/udp
 CMD [ "gochain" ]
