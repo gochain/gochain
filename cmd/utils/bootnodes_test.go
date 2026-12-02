@@ -318,3 +318,52 @@ func TestSetBootstrapNodesWithFetcher(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshRemoteBootstrapNodesWithFetcher(t *testing.T) {
+	embeddedNode := discover.MustParseNode("enode://" + testNodeID2 + "@10.0.0.9:30303")
+	remoteMainnet := "enode://" + testNodeID1 + "@10.0.0.1:30303"
+
+	t.Run("overwrites pre-populated fallback slice when fetch succeeds", func(t *testing.T) {
+		fetcher := func(_ context.Context, _ string) (*params.BootnodeList, error) {
+			return &params.BootnodeList{Mainnet: []string{remoteMainnet}}, nil
+		}
+		ctx := newBootnodeTestContext(t)
+		cfg := p2p.Config{BootstrapNodes: []*discover.Node{embeddedNode}}
+		refreshRemoteBootstrapNodesWithFetcher(ctx, &cfg, fetcher, nil)
+
+		if len(cfg.BootstrapNodes) != 1 || cfg.BootstrapNodes[0].String() != remoteMainnet {
+			t.Fatalf("expected remote bootnode to replace fallback, got %v", cfg.BootstrapNodes)
+		}
+	})
+
+	t.Run("preserves existing bootnodes on fetch failure", func(t *testing.T) {
+		fetcher := func(_ context.Context, _ string) (*params.BootnodeList, error) {
+			return nil, errors.New("timeout")
+		}
+		ctx := newBootnodeTestContext(t)
+		cfg := p2p.Config{BootstrapNodes: []*discover.Node{embeddedNode}}
+		refreshRemoteBootstrapNodesWithFetcher(ctx, &cfg, fetcher, nil)
+
+		if len(cfg.BootstrapNodes) != 1 || cfg.BootstrapNodes[0].ID != embeddedNode.ID {
+			t.Fatalf("expected existing bootnodes preserved on fetch error, got %v", cfg.BootstrapNodes)
+		}
+	})
+
+	t.Run("skips fetch when --bootnodesv4 is set", func(t *testing.T) {
+		called := false
+		fetcher := func(_ context.Context, _ string) (*params.BootnodeList, error) {
+			called = true
+			return &params.BootnodeList{Mainnet: []string{remoteMainnet}}, nil
+		}
+		ctx := newBootnodeTestContext(t, "--bootnodesv4", embeddedNode.String())
+		cfg := p2p.Config{BootstrapNodes: []*discover.Node{embeddedNode}}
+		refreshRemoteBootstrapNodesWithFetcher(ctx, &cfg, fetcher, nil)
+
+		if called {
+			t.Fatal("fetcher should not be called when --bootnodesv4 is set")
+		}
+		if len(cfg.BootstrapNodes) != 1 || cfg.BootstrapNodes[0].ID != embeddedNode.ID {
+			t.Fatalf("expected --bootnodesv4 entry preserved, got %v", cfg.BootstrapNodes)
+		}
+	})
+}
