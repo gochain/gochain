@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gochain/gochain/v5/log"
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	bootnodesFetchTimeout = 5 * time.Second
-	bootnodeLookupTimeout = 5 * time.Second
+	bootnodesFetchTimeout        = 5 * time.Second
+	bootnodeLookupTimeout        = 5 * time.Second
+	maxConcurrentBootnodeLookups = 8
 )
 
 // BootnodesURLFlag configures the remote JSON URL for fetching default bootstrap nodes.
@@ -119,23 +121,52 @@ func splitBootnodeFlag(raw string) []string {
 }
 
 func parseBootstrapNodes(ctx context.Context, urls []string, lookupFn ipLookupFunc) []*discover.Node {
-	nodes := make([]*discover.Node, 0, len(urls))
-	seen := make(map[discover.NodeID]struct{}, len(urls))
+	entries := make([]string, 0, len(urls))
 	for _, raw := range urls {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			entries = append(entries, trimmed)
+		}
+	}
+	if len(entries) == 0 {
+		return []*discover.Node{}
+	}
+
+	// Share a single timeout budget across all entries and resolve concurrently
+	// so slow or failing DNS lookups cannot accumulate sequentially.
+	lookupCtx, cancel := context.WithTimeout(ctx, bootnodeLookupTimeout)
+	defer cancel()
+
+	type parseResult struct {
+		node *discover.Node
+		err  error
+	}
+	results := make([]parseResult, len(entries))
+	sem := make(chan struct{}, maxConcurrentBootnodeLookups)
+	var wg sync.WaitGroup
+	for i, raw := range entries {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, enode string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			n, err := parseBootstrapNode(lookupCtx, enode, lookupFn)
+			results[idx] = parseResult{node: n, err: err}
+		}(i, raw)
+	}
+	wg.Wait()
+
+	nodes := make([]*discover.Node, 0, len(entries))
+	seen := make(map[discover.NodeID]struct{}, len(entries))
+	for i, res := range results {
+		if res.err != nil {
+			log.Error("Bootstrap URL invalid", "enode", entries[i], "err", res.err)
 			continue
 		}
-		node, err := parseBootstrapNode(ctx, trimmed, lookupFn)
-		if err != nil {
-			log.Error("Bootstrap URL invalid", "enode", trimmed, "err", err)
+		if _, dup := seen[res.node.ID]; dup {
 			continue
 		}
-		if _, dup := seen[node.ID]; dup {
-			continue
-		}
-		seen[node.ID] = struct{}{}
-		nodes = append(nodes, node)
+		seen[res.node.ID] = struct{}{}
+		nodes = append(nodes, res.node)
 	}
 	return nodes
 }

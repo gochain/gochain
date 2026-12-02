@@ -6,6 +6,7 @@ import (
 	"flag"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/gochain/gochain/v5/p2p"
 	"github.com/gochain/gochain/v5/p2p/discover"
@@ -101,6 +102,67 @@ func TestParseBootstrapNodeHostname(t *testing.T) {
 		if _, err := parseBootstrapNode(context.Background(), bad, lookup); err == nil {
 			t.Errorf("expected error for invalid bootnode %q", bad)
 		}
+	}
+}
+
+func TestParseBootstrapNodesConcurrentWithSharedTimeout(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	lookup := func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		switch host {
+		case "host1.gochain.io":
+			return []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}, nil
+		case "host2.gochain.io":
+			return []net.IPAddr{{IP: net.ParseIP("10.0.0.2")}}, nil
+		default:
+			return nil, errors.New("unknown host")
+		}
+	}
+
+	urls := []string{
+		"enode://" + testNodeID1 + "@host1.gochain.io:30303",
+		"enode://" + testNodeID2 + "@host2.gochain.io:30303",
+	}
+
+	done := make(chan []*discover.Node, 1)
+	go func() {
+		done <- parseBootstrapNodes(context.Background(), urls, lookup)
+	}()
+
+	// Both lookups must be running concurrently before release is closed.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("expected hostname lookups to run concurrently")
+		}
+	}
+	close(release)
+
+	nodes := <-done
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 resolved nodes, got %d", len(nodes))
+	}
+	if !nodes[0].IP.Equal(net.ParseIP("10.0.0.1")) || !nodes[1].IP.Equal(net.ParseIP("10.0.0.2")) {
+		t.Fatalf("expected input order preserved, got %v, %v", nodes[0].IP, nodes[1].IP)
+	}
+
+	// Shared parent context timeout cancels all pending lookups together.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	blockingLookup := func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	timedOut := parseBootstrapNodes(shortCtx, urls, blockingLookup)
+	if len(timedOut) != 0 {
+		t.Fatalf("expected 0 nodes when shared context times out, got %d", len(timedOut))
 	}
 }
 
