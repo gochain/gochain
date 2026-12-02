@@ -27,8 +27,9 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		DatabaseCache           int
 		TrieCache               int
 		TrieTimeout             time.Duration
-		Etherbase               common.Address `toml:",omitempty"`
-		MinerExtraData          hexutil.Bytes  `toml:",omitempty"`
+		Etherbase               common.Address   `toml:",omitempty"`
+		MinerSigners            []common.Address `toml:",omitempty"`
+		MinerExtraData          hexutil.Bytes    `toml:",omitempty"`
 		MinerGasPrice           *big.Int
 		TxPool                  core.TxPoolConfig
 		GPO                     gasprice.Config
@@ -46,6 +47,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.TrieCache = c.TrieCache
 	enc.TrieTimeout = c.TrieTimeout
 	enc.Etherbase = c.Etherbase
+	enc.MinerSigners = c.MinerSigners
 	enc.MinerExtraData = c.MinerExtraData
 	enc.MinerGasPrice = c.MinerGasPrice
 	enc.TxPool = c.TxPool
@@ -68,8 +70,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		DatabaseCache           *int
 		TrieCache               *int
 		TrieTimeout             *time.Duration
-		Etherbase               *common.Address `toml:",omitempty"`
-		MinerExtraData          *hexutil.Bytes  `toml:",omitempty"`
+		Etherbase               *common.Address  `toml:",omitempty"`
+		MinerSigners            []common.Address `toml:",omitempty"`
+		MinerExtraData          *hexutil.Bytes   `toml:",omitempty"`
 		MinerGasPrice           *big.Int
 		TxPool                  *core.TxPoolConfig
 		GPO                     *gasprice.Config
@@ -110,6 +113,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.Etherbase != nil {
 		c.Etherbase = *dec.Etherbase
+	}
+	if dec.MinerSigners != nil {
+		c.MinerSigners = dec.MinerSigners
 	}
 	if dec.MinerExtraData != nil {
 		c.MinerExtraData = *dec.MinerExtraData

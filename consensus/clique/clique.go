@@ -24,6 +24,8 @@ import (
 	"io"
 	"math/big"
 	"math/rand"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -176,9 +178,8 @@ type Clique struct {
 
 	proposals map[common.Address]propose // Current list of proposals we are pushing
 
-	signer common.Address     // Address of the signing key
-	signFn consensus.SignerFn // Signer function to authorize hashes with
-	lock   sync.RWMutex       // Protects the signer fields
+	signers map[common.Address]consensus.SignerFn // Map of local signing keys to their signer functions
+	lock    sync.RWMutex                          // Protects the signer fields
 }
 
 // New creates a Clique proof-of-authority consensus engine with the initial
@@ -199,6 +200,7 @@ func New(config *params.CliqueConfig, db common.Database) *Clique {
 		recents:    recents,
 		signatures: signatures,
 		proposals:  make(map[common.Address]propose),
+		signers:    make(map[common.Address]consensus.SignerFn),
 	}
 }
 
@@ -503,18 +505,33 @@ func (c *Clique) Prepare(chain consensus.ChainReader, header *types.Header) erro
 	if err != nil {
 		return err
 	}
-	if c.signer != (common.Address{}) {
-		// Check that we can sign.
-		if _, ok := snap.Signers[c.signer]; !ok {
-			return fmt.Errorf("not authorized to sign: %s", c.signer.Hex())
+	c.lock.RLock()
+	signerCount := len(c.signers)
+	signer, diff, authorized := c.selectSignerLocked(snap)
+	var signerList string
+	if signerCount > 0 && !authorized {
+		signerList = c.signerListStringLocked()
+	}
+	c.lock.RUnlock()
+
+	if signerCount > 0 {
+		// Check that at least one configured local signer is authorized.
+		if !authorized {
+			return fmt.Errorf("not authorized to sign: %s", signerList)
 		}
+		// Calculate and validate the difficulty.
+		if diff == 0 {
+			return ErrIneligibleSigner
+		}
+		// In multi-signer mode, update Coinbase to the selected active signer when mining.
+		if signerCount > 1 && header.Coinbase != (common.Address{}) {
+			header.Coinbase = signer
+		}
+		header.Difficulty = new(big.Int).SetUint64(diff)
+	} else {
+		// Calculate difficulty when not actively mining (e.g. pending block).
+		header.Difficulty = new(big.Int).SetUint64(CalcDifficulty(snap.Signers, common.Address{}))
 	}
-	// Calculate and validate the difficulty.
-	diff := CalcDifficulty(snap.Signers, c.signer)
-	if c.signer != (common.Address{}) && diff == 0 {
-		return ErrIneligibleSigner
-	}
-	header.Difficulty = new(big.Int).SetUint64(diff)
 
 	header.Extra = ExtraEnsureVanity(header.Extra)
 	//if not checkpoint
@@ -570,8 +587,53 @@ func (c *Clique) Authorize(signer common.Address, signFn consensus.SignerFn) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	c.signer = signer
-	c.signFn = signFn
+	c.signers = make(map[common.Address]consensus.SignerFn)
+	if signer != (common.Address{}) && signFn != nil {
+		c.signers[signer] = signFn
+	}
+}
+
+// AuthorizeMulti injects multiple local signing keys into the consensus engine.
+// For each block, Clique selects the highest-priority eligible signer from this set.
+func (c *Clique) AuthorizeMulti(signers map[common.Address]consensus.SignerFn) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.signers = make(map[common.Address]consensus.SignerFn, len(signers))
+	for addr, fn := range signers {
+		if addr != (common.Address{}) && fn != nil {
+			c.signers[addr] = fn
+		}
+	}
+}
+
+// selectSignerLocked returns the highest-priority eligible local signer and its difficulty
+// for the given snapshot, along with whether any local signer is authorized in the snapshot.
+// The caller must hold c.lock.
+func (c *Clique) selectSignerLocked(snap *Snapshot) (signer common.Address, diff uint64, authorized bool) {
+	for addr := range c.signers {
+		if _, ok := snap.Signers[addr]; !ok {
+			continue
+		}
+		authorized = true
+		d := CalcDifficulty(snap.Signers, addr)
+		if d > diff || (d == diff && d > 0 && bytes.Compare(addr[:], signer[:]) < 0) {
+			signer = addr
+			diff = d
+		}
+	}
+	return signer, diff, authorized
+}
+
+// signerListStringLocked returns a sorted, comma-separated hex list of configured local signers.
+// The caller must hold c.lock.
+func (c *Clique) signerListStringLocked() string {
+	addrs := make([]string, 0, len(c.signers))
+	for addr := range c.signers {
+		addrs = append(addrs, addr.Hex())
+	}
+	sort.Strings(addrs)
+	return strings.Join(addrs, ", ")
 }
 
 // Seal implements consensus.Engine, attempting to create a sealed block using
@@ -588,19 +650,54 @@ func (c *Clique) Seal(chain consensus.ChainReader, block *types.Block, stop <-ch
 	if c.config.Period == 0 && len(block.Transactions()) == 0 {
 		return nil, nil, errWaitTransactions
 	}
-	// Don't hold the signer fields for the entire sealing procedure
-	c.lock.RLock()
-	signer, signFn := c.signer, c.signFn
-	c.lock.RUnlock()
 
 	// Bail out if we're unauthorized to sign a block
 	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// Don't hold the signer fields for the entire sealing procedure
+	c.lock.RLock()
+	var (
+		signer        common.Address
+		signFn        consensus.SignerFn
+		signerList    string
+		anyAuthorized bool
+	)
+	if len(c.signers) == 1 {
+		for addr, fn := range c.signers {
+			signer, signFn = addr, fn
+		}
+	} else if header.Coinbase != (common.Address{}) {
+		signer = header.Coinbase
+		signFn = c.signers[header.Coinbase]
+	} else {
+		selected, _, ok := c.selectSignerLocked(snap)
+		anyAuthorized = ok
+		if ok && selected != (common.Address{}) {
+			signer, signFn = selected, c.signers[selected]
+		} else if len(c.signers) > 1 {
+			signerList = c.signerListStringLocked()
+		}
+	}
+	c.lock.RUnlock()
+
+	if header.Coinbase == (common.Address{}) && signer == (common.Address{}) && anyAuthorized {
+		log.Info("Signed recently, must wait for others", "number", number)
+		<-stop
+		return nil, nil, nil
+	}
+
 	lastBlockSigned, authorized := snap.Signers[signer]
 	if !authorized {
+		if signerList != "" {
+			return nil, nil, fmt.Errorf("%s not authorized to sign", signerList)
+		}
 		return nil, nil, fmt.Errorf("%s not authorized to sign", signer.Hex())
+	}
+	if signFn == nil {
+		return nil, nil, fmt.Errorf("%s missing signing function", signer.Hex())
 	}
 
 	if lastBlockSigned > 0 {
