@@ -84,6 +84,28 @@ type GoChain struct {
 	lock sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
 }
 
+// sanitizeMinerSigners validates and deduplicates configured miner signer
+// addresses while preserving order. Zero addresses are rejected so TOML/Go
+// configuration validation matches CLI flag parsing.
+func sanitizeMinerSigners(configured []common.Address) ([]common.Address, error) {
+	if len(configured) == 0 {
+		return nil, nil
+	}
+	seen := make(map[common.Address]struct{}, len(configured))
+	signers := make([]common.Address, 0, len(configured))
+	for _, addr := range configured {
+		if addr == (common.Address{}) {
+			return nil, errors.New("invalid configuration: MinerSigners contains zero address")
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		signers = append(signers, addr)
+	}
+	return signers, nil
+}
+
 // New creates a new GoChain object (including the
 // initialisation of the common GoChain object)
 func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
@@ -92,6 +114,10 @@ func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
 	}
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
+	}
+	signers, err := sanitizeMinerSigners(config.MinerSigners)
+	if err != nil {
+		return nil, err
 	}
 	chainDb, err := CreateDB(sctx, config, "chaindata")
 	if err != nil {
@@ -115,22 +141,8 @@ func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
 		return nil, fmt.Errorf("invalid configuration, clique is nil: %v", chainConfig)
 	}
 	etherbase := config.Etherbase
-	var signers []common.Address
-	if len(config.MinerSigners) > 0 {
-		seen := make(map[common.Address]struct{}, len(config.MinerSigners))
-		for _, addr := range config.MinerSigners {
-			if addr == (common.Address{}) {
-				continue
-			}
-			if _, dup := seen[addr]; dup {
-				continue
-			}
-			seen[addr] = struct{}{}
-			signers = append(signers, addr)
-		}
-		if etherbase == (common.Address{}) && len(signers) > 0 {
-			etherbase = signers[0]
-		}
+	if etherbase == (common.Address{}) && len(signers) > 0 {
+		etherbase = signers[0]
 	}
 	eth := &GoChain{
 		config:         config,

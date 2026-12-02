@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gochain/gochain/v5/common"
+	"github.com/gochain/gochain/v5/eth/downloader"
 	"github.com/naoina/toml"
 )
 
@@ -45,5 +46,39 @@ MinerSigners = ["` + addr1.Hex() + `", "` + addr2.Hex() + `"]
 	}
 	if !strings.Contains(string(raw), "MinerSigners") || !strings.Contains(string(raw), addr2.Hex()) {
 		t.Fatalf("expected marshaled TOML to contain MinerSigners and %s, got:\n%s", addr2.Hex(), string(raw))
+	}
+}
+
+func TestSanitizeMinerSigners(t *testing.T) {
+	addr1 := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	addr2 := common.HexToAddress("0x2222222222222222222222222222222222222222")
+
+	// Empty configuration returns nil without error.
+	got, err := sanitizeMinerSigners(nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected nil, nil for empty config, got %v, %v", got, err)
+	}
+
+	// Valid entries are deduplicated while preserving order.
+	got, err = sanitizeMinerSigners([]common.Address{addr1, addr2, addr1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 || got[0] != addr1 || got[1] != addr2 {
+		t.Fatalf("unexpected sanitized signers: got %v, want [%s %s]", got, addr1.Hex(), addr2.Hex())
+	}
+
+	// Zero-only or mixed-with-zero configurations are rejected consistently with CLI validation.
+	for _, invalid := range [][]common.Address{
+		{{}},
+		{{}, {}},
+		{addr1, {}},
+	} {
+		if _, err := sanitizeMinerSigners(invalid); err == nil {
+			t.Errorf("expected error for MinerSigners=%v, got nil", invalid)
+		}
+		if _, err := New(nil, &Config{SyncMode: downloader.FullSync, MinerSigners: invalid}); err == nil {
+			t.Errorf("expected eth.New to reject MinerSigners=%v, got nil", invalid)
+		}
 	}
 }
