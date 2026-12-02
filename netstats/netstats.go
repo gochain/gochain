@@ -76,6 +76,7 @@ type Service struct {
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
+	wg       sync.WaitGroup
 }
 
 // reporter manages a single netstats WebSocket session for one reported node name.
@@ -162,7 +163,7 @@ func (s *Service) newReporter(name string) *reporter {
 		node:    name,
 		headCh:  make(chan *types.Block, 1),
 		txCh:    make(chan struct{}, 1),
-		pongCh:  make(chan struct{}),
+		pongCh:  make(chan struct{}, 1),
 		histCh:  make(chan []uint64, 1),
 	}
 }
@@ -187,7 +188,11 @@ func (s *Service) Start(server *p2p.Server) error {
 	quitCh := s.fanOutEvents(reporters)
 	urls := s.resolveURLs()
 	for _, r := range reporters {
-		go r.loop(urls, quitCh)
+		s.wg.Add(1)
+		go func(r *reporter) {
+			defer s.wg.Done()
+			r.loop(urls, quitCh)
+		}(r)
 	}
 
 	log.Info("Stats daemon started", "nodes", s.nodes)
@@ -199,6 +204,7 @@ func (s *Service) Stop() error {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
 	})
+	s.wg.Wait()
 	log.Info("Stats daemon stopped")
 	return nil
 }
@@ -225,7 +231,9 @@ func (s *Service) fanOutEvents(reporters []*reporter) <-chan struct{} {
 
 	blockchain.SubscribeChainHeadEvent(chainHeadCh, "netstats.Service")
 	txpool.SubscribeNewTxsEvent(txEventCh, "netstats.Service")
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		defer close(quitCh)
 		defer blockchain.UnsubscribeChainHeadEvent(chainHeadCh)
 		defer txpool.UnsubscribeNewTxsEvent(txEventCh)
@@ -296,7 +304,11 @@ func (r *reporter) loop(urls []string, quitCh <-chan struct{}) {
 		default:
 		}
 		// Respond to specific requests.
-		go r.readLoop(conn)
+		r.service.wg.Add(1)
+		go func(conn *websocket.Conn) {
+			defer r.service.wg.Done()
+			r.readLoop(conn)
+		}(conn)
 		// Scheduled and triggered reports.
 		r.reportLoop(conn, quitCh)
 		select {
@@ -554,6 +566,12 @@ func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-ch
 func (r *reporter) reportLatency(ctx context.Context, conn *websocket.Conn, quitCh <-chan struct{}) error {
 	ctx, span := trace.StartSpan(ctx, "Service.reportLatency")
 	defer span.End()
+
+	// Drain any stale pong before issuing a new ping.
+	select {
+	case <-r.pongCh:
+	default:
+	}
 
 	// Send the current time to the netstats server
 	start := time.Now()
