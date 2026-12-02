@@ -523,7 +523,10 @@ func (c *Clique) Prepare(chain consensus.ChainReader, header *types.Header) erro
 		if diff == 0 {
 			return ErrIneligibleSigner
 		}
-		header.Coinbase = signer
+		// In multi-signer mode, update Coinbase to the selected active signer when mining.
+		if signerCount > 1 && header.Coinbase != (common.Address{}) {
+			header.Coinbase = signer
+		}
 		header.Difficulty = new(big.Int).SetUint64(diff)
 	} else {
 		// Calculate difficulty when not actively mining (e.g. pending block).
@@ -662,7 +665,11 @@ func (c *Clique) Seal(chain consensus.ChainReader, block *types.Block, stop <-ch
 		signerList    string
 		anyAuthorized bool
 	)
-	if header.Coinbase != (common.Address{}) {
+	if len(c.signers) == 1 {
+		for addr, fn := range c.signers {
+			signer, signFn = addr, fn
+		}
+	} else if header.Coinbase != (common.Address{}) {
 		signer = header.Coinbase
 		signFn = c.signers[header.Coinbase]
 	} else {
@@ -670,10 +677,6 @@ func (c *Clique) Seal(chain consensus.ChainReader, block *types.Block, stop <-ch
 		anyAuthorized = ok
 		if ok && selected != (common.Address{}) {
 			signer, signFn = selected, c.signers[selected]
-		} else if len(c.signers) == 1 {
-			for addr, fn := range c.signers {
-				signer, signFn = addr, fn
-			}
 		} else if len(c.signers) > 1 {
 			signerList = c.signerListStringLocked()
 		}

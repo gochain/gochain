@@ -117,9 +117,18 @@ func New(sctx *node.ServiceContext, config *Config) (*GoChain, error) {
 	etherbase := config.Etherbase
 	var signers []common.Address
 	if len(config.MinerSigners) > 0 {
-		signers = make([]common.Address, len(config.MinerSigners))
-		copy(signers, config.MinerSigners)
-		if etherbase == (common.Address{}) {
+		seen := make(map[common.Address]struct{}, len(config.MinerSigners))
+		for _, addr := range config.MinerSigners {
+			if addr == (common.Address{}) {
+				continue
+			}
+			if _, dup := seen[addr]; dup {
+				continue
+			}
+			seen[addr] = struct{}{}
+			signers = append(signers, addr)
+		}
+		if etherbase == (common.Address{}) && len(signers) > 0 {
 			etherbase = signers[0]
 		}
 	}

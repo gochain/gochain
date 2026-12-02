@@ -553,3 +553,98 @@ func TestMultiSignerPartialSetAndCooldown(t *testing.T) {
 		t.Fatalf("expected unauthorized error, got %v", err)
 	}
 }
+
+func TestSingleSignerAndPendingBackwardsCompat(t *testing.T) {
+	pool := newTesterAccountPool()
+	// Sort so signerA < signerB and signerA is deterministically eligible for block 1.
+	names := []string{"A", "B"}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := pool.address(names[i]), pool.address(names[j])
+		return bytes.Compare(a[:], b[:]) < 0
+	})
+	signerA, signerB := pool.address(names[0]), pool.address(names[1])
+	customPayout := pool.address("P")
+
+	db := ethdb.NewMemDatabase()
+	gspec := &core.Genesis{
+		Config:    params.AllCliqueProtocolChanges,
+		Timestamp: 1,
+		ExtraData: ExtraEnsureVanity(nil),
+		Signers:   []common.Address{signerA, signerB},
+		Voters:    []common.Address{signerA, signerB},
+		Signer:    make([]byte, signatureLength),
+	}
+	genesis := gspec.MustCommit(db)
+	chain := &mockAPIChainReader{headers: []*types.Header{genesis.Header()}}
+
+	engine := New(&params.CliqueConfig{Period: 1, Epoch: 30000}, db)
+
+	// 1. Single-signer mode preserves an explicit custom header.Coinbase in Prepare and Seal.
+	engine.Authorize(signerA, pool.signFn(names[0]))
+	header := &types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesis.Hash(),
+		UncleHash:  types.EmptyUncleHash,
+		GasLimit:   genesis.GasLimit(),
+		Coinbase:   customPayout,
+	}
+	if err := engine.Prepare(chain, header); err != nil {
+		t.Fatalf("single-signer Prepare failed: %v", err)
+	}
+	if header.Coinbase != customPayout {
+		t.Fatalf("single-signer Prepare overwrote Coinbase: got %s, want %s", header.Coinbase.Hex(), customPayout.Hex())
+	}
+	header.Time = big.NewInt(2)
+	sealed, _, err := engine.Seal(chain, types.NewBlockWithHeader(header), make(chan struct{}))
+	if err != nil {
+		t.Fatalf("single-signer Seal failed: %v", err)
+	}
+	author, err := engine.Author(sealed.Header())
+	if err != nil || author != signerA {
+		t.Fatalf("expected author %s, got %s (err=%v)", signerA.Hex(), author.Hex(), err)
+	}
+
+	// 2. Single-signer mode preserves zero Coinbase for stopped/pending blocks.
+	pendingSingle := &types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesis.Hash(),
+		GasLimit:   genesis.GasLimit(),
+	}
+	if err := engine.Prepare(chain, pendingSingle); err != nil {
+		t.Fatalf("single-signer pending Prepare failed: %v", err)
+	}
+	if pendingSingle.Coinbase != (common.Address{}) {
+		t.Fatalf("expected zero Coinbase for pending block, got %s", pendingSingle.Coinbase.Hex())
+	}
+
+	// 3. Multi-signer mode preserves zero Coinbase when stopped/pending,
+	//    and updates Coinbase to the active signer when non-zero (actively mining).
+	engine.AuthorizeMulti(map[common.Address]consensus.SignerFn{
+		signerA: pool.signFn(names[0]),
+		signerB: pool.signFn(names[1]),
+	})
+	pendingMulti := &types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesis.Hash(),
+		GasLimit:   genesis.GasLimit(),
+	}
+	if err := engine.Prepare(chain, pendingMulti); err != nil {
+		t.Fatalf("multi-signer pending Prepare failed: %v", err)
+	}
+	if pendingMulti.Coinbase != (common.Address{}) {
+		t.Fatalf("expected zero Coinbase for multi-signer pending block, got %s", pendingMulti.Coinbase.Hex())
+	}
+
+	miningMulti := &types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesis.Hash(),
+		GasLimit:   genesis.GasLimit(),
+		Coinbase:   customPayout,
+	}
+	if err := engine.Prepare(chain, miningMulti); err != nil {
+		t.Fatalf("multi-signer mining Prepare failed: %v", err)
+	}
+	if miningMulti.Coinbase != signerA {
+		t.Fatalf("expected multi-signer mining Prepare to set Coinbase to active signer %s, got %s", signerA.Hex(), miningMulti.Coinbase.Hex())
+	}
+}
