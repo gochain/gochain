@@ -58,6 +58,7 @@ var (
 		utils.PasswordFileFlag,
 		utils.AllowInsecureUnlockFlag,
 		utils.BootnodesFlag,
+		utils.BootnodesURLFlag,
 		utils.BootnodesV4Flag,
 		utils.DataDirFlag,
 		utils.KeyStoreDirFlag,
@@ -224,7 +225,7 @@ func gochain(ctx *cli.Context) error {
 		}
 	}
 
-	node := makeFullNode(ctx)
+	node := makeLiveNode(ctx)
 	startNode(ctx, node)
 	node.Wait()
 	return nil

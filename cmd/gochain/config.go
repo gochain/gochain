@@ -103,6 +103,10 @@ func defaultNodeConfig() node.Config {
 }
 
 func makeConfigNode(ctx *cli.Context) (*node.Node, gochainConfig) {
+	return makeConfigNodeWithRemoteBootnodes(ctx, false)
+}
+
+func makeConfigNodeWithRemoteBootnodes(ctx *cli.Context, fetchRemoteBootnodes bool) (*node.Node, gochainConfig) {
 	// Load defaults.
 	cfg := gochainConfig{
 		Eth:  eth.DefaultConfig,
@@ -115,9 +119,13 @@ func makeConfigNode(ctx *cli.Context) (*node.Node, gochainConfig) {
 			utils.Fatalf("%v", err)
 		}
 	}
+	hasConfiguredBootnodes := cfg.Node.P2P.BootstrapNodes != nil
 
 	// Apply flags.
 	utils.SetNodeConfig(ctx, &cfg.Node)
+	if fetchRemoteBootnodes && !hasConfiguredBootnodes {
+		utils.RefreshRemoteBootstrapNodes(ctx, &cfg.Node.P2P)
+	}
 	stack, err := node.New(&cfg.Node)
 	if err != nil {
 		utils.Fatalf("Failed to create the protocol stack: %v", err)
@@ -134,7 +142,15 @@ func makeConfigNode(ctx *cli.Context) (*node.Node, gochainConfig) {
 }
 
 func makeFullNode(ctx *cli.Context) *node.Node {
-	stack, cfg := makeConfigNode(ctx)
+	return makeFullNodeWithRemoteBootnodes(ctx, false)
+}
+
+func makeLiveNode(ctx *cli.Context) *node.Node {
+	return makeFullNodeWithRemoteBootnodes(ctx, true)
+}
+
+func makeFullNodeWithRemoteBootnodes(ctx *cli.Context, fetchRemoteBootnodes bool) *node.Node {
+	stack, cfg := makeConfigNodeWithRemoteBootnodes(ctx, fetchRemoteBootnodes)
 	if ctx.GlobalIsSet(utils.ConstantinopleOverrideFlag.Name) {
 		cfg.Eth.ConstantinopleOverride = new(big.Int).SetUint64(ctx.GlobalUint64(utils.ConstantinopleOverrideFlag.Name))
 	}

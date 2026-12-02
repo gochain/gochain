@@ -156,6 +156,7 @@ var AppHelpFlagGroups = []flagGroup{
 		Name: "NETWORKING",
 		Flags: []cli.Flag{
 			utils.BootnodesFlag,
+			utils.BootnodesURLFlag,
 			utils.BootnodesV4Flag,
 			utils.ListenPortFlag,
 			utils.MaxPeersFlag,
