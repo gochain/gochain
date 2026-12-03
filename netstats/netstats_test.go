@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gochain/gochain/v5/common"
 	"github.com/gochain/gochain/v5/crypto"
 	"github.com/gochain/gochain/v5/p2p"
 	"golang.org/x/net/websocket"
@@ -216,6 +217,39 @@ func TestMultiNameReporterLoginAndLatency(t *testing.T) {
 		if !latencies[want] {
 			t.Errorf("expected latency report for %q", want)
 		}
+	}
+}
+
+func TestIsSyncing(t *testing.T) {
+	tests := []struct {
+		current uint64
+		highest uint64
+		want    bool
+	}{
+		{current: 0, highest: 0, want: false},
+		{current: 100, highest: 0, want: false},
+		{current: 100, highest: 100, want: false},
+		{current: 101, highest: 100, want: false},
+		{current: 99, highest: 100, want: true},
+	}
+	for _, tc := range tests {
+		if got := isSyncing(tc.current, tc.highest); got != tc.want {
+			t.Errorf("isSyncing(%d, %d) = %v, want %v", tc.current, tc.highest, got, tc.want)
+		}
+	}
+}
+
+func TestShouldReportBlock(t *testing.T) {
+	h1 := common.HexToHash("0x01")
+	h2 := common.HexToHash("0x02")
+	if !shouldReportBlock(common.Hash{}, h1) {
+		t.Error("expected initial block to be reported")
+	}
+	if shouldReportBlock(h1, h1) {
+		t.Error("expected duplicate head block to be skipped")
+	}
+	if !shouldReportBlock(h1, h2) {
+		t.Error("expected new head block to be reported")
 	}
 }
 

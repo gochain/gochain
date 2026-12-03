@@ -49,6 +49,10 @@ const (
 	// historyUpdateRange is the number of blocks a node should report upon login or
 	// history request.
 	historyUpdateRange = 50
+
+	// fullReportInterval controls how often periodic latency/pending/stats reports
+	// are pushed. New blocks are still reported immediately via headCh.
+	fullReportInterval = 15 * time.Second
 )
 
 type txPool interface {
@@ -88,6 +92,8 @@ type reporter struct {
 	txCh   chan struct{}
 	pongCh chan struct{}
 	histCh chan []uint64
+
+	lastReportedBlock common.Hash
 }
 
 type Config struct {
@@ -428,14 +434,15 @@ func (r *reporter) readLoop(conn *websocket.Conn) {
 // reportLoop sends status updates until the connection breaks.
 func (r *reporter) reportLoop(conn *websocket.Conn, quitCh <-chan struct{}) {
 	defer conn.Close()
+	r.lastReportedBlock = common.Hash{}
 
 	// Send the initial stats so our node looks decent from the get go
-	if err := r.report(context.Background(), conn, quitCh); err != nil {
+	if err := r.report(context.Background(), conn, quitCh, true); err != nil {
 		log.Warn("Initial stats report failed", "node", r.node, "err", err)
 		return
 	}
 
-	fullReport := time.NewTicker(5 * time.Second)
+	fullReport := time.NewTicker(fullReportInterval)
 	defer fullReport.Stop()
 
 	var err error
@@ -446,7 +453,7 @@ func (r *reporter) reportLoop(conn *websocket.Conn, quitCh <-chan struct{}) {
 
 		case <-fullReport.C:
 			ctx, span := trace.StartSpan(context.Background(), "Service.reportLoop-fullReport")
-			if err = r.report(ctx, conn, quitCh); err != nil {
+			if err = r.report(ctx, conn, quitCh, false); err != nil {
 				log.Warn("Full stats report failed", "node", r.node, "err", err)
 			}
 			span.End()
@@ -542,15 +549,17 @@ func (r *reporter) login(conn *websocket.Conn) error {
 // report collects all possible data to report and send it to the stats server.
 // This should only be used on reconnects or rarely to avoid overloading the
 // server. Use the individual methods for reporting subscribed events.
-func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-chan struct{}) error {
+func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-chan struct{}, forceBlock bool) error {
 	ctx, span := trace.StartSpan(ctx, "Service.report")
 	defer span.End()
 
 	if err := r.reportLatency(ctx, conn, quitCh); err != nil {
 		return err
 	}
-	if err := r.reportBlock(ctx, conn, nil); err != nil {
-		return err
+	if forceBlock || r.shouldReportHead() {
+		if err := r.reportBlock(ctx, conn, nil); err != nil {
+			return err
+		}
 	}
 	if err := r.reportPending(ctx, conn); err != nil {
 		return err
@@ -559,6 +568,18 @@ func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-ch
 		return err
 	}
 	return nil
+}
+
+func (r *reporter) shouldReportHead() bool {
+	header := r.service.eth.BlockChain().CurrentHeader()
+	if header == nil {
+		return true
+	}
+	return shouldReportBlock(r.lastReportedBlock, header.Hash())
+}
+
+func shouldReportBlock(lastReported, current common.Hash) bool {
+	return lastReported == (common.Hash{}) || lastReported != current
 }
 
 // reportLatency sends a ping request to the server, measures the RTT time and
@@ -661,7 +682,11 @@ func (r *reporter) reportBlock(ctx context.Context, conn *websocket.Conn, block 
 	report := map[string][]interface{}{
 		"emit": {"block", stats},
 	}
-	return websocket.JSON.Send(conn, report)
+	if err := websocket.JSON.Send(conn, report); err != nil {
+		return err
+	}
+	r.lastReportedBlock = details.Hash
+	return nil
 }
 
 // assembleBlockStats retrieves any required metadata to report a single block
@@ -806,7 +831,7 @@ func (r *reporter) reportStats(ctx context.Context, conn *websocket.Conn) error 
 	mining := r.service.eth.Miner().Mining()
 
 	sync := r.service.eth.Downloader().Progress()
-	syncing := r.service.eth.BlockChain().CurrentHeader().Number.Uint64() >= sync.HighestBlock
+	syncing := isSyncing(r.service.eth.BlockChain().CurrentHeader().Number.Uint64(), sync.HighestBlock)
 
 	var gasprice int
 	if price, err := r.service.eth.ApiBackend.SuggestPrice(ctx); err == nil && price != nil {
@@ -830,4 +855,8 @@ func (r *reporter) reportStats(ctx context.Context, conn *websocket.Conn) error 
 		"emit": {"stats", stats},
 	}
 	return websocket.JSON.Send(conn, report)
+}
+
+func isSyncing(current, highest uint64) bool {
+	return current < highest
 }
