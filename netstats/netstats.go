@@ -571,11 +571,11 @@ func (r *reporter) report(ctx context.Context, conn *websocket.Conn, quitCh <-ch
 }
 
 func (r *reporter) shouldReportHead() bool {
-	header := r.service.eth.BlockChain().CurrentHeader()
-	if header == nil {
+	block := r.service.eth.BlockChain().CurrentBlock()
+	if block == nil {
 		return true
 	}
-	return shouldReportBlock(r.lastReportedBlock, header.Hash())
+	return shouldReportBlock(r.lastReportedBlock, block.Hash())
 }
 
 func shouldReportBlock(lastReported, current common.Hash) bool {
