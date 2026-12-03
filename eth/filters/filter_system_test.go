@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -596,3 +597,61 @@ func TestPendingLogsSubscription(t *testing.T) {
 		backend.pendingLogsFeed.Send(l)
 	}
 }
+
+func TestPublicFilterAPI_LogQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	db := ethdb.NewMemDatabase()
+	// Write a chain of 15 headers so head = 14.
+	var lastHash common.Hash
+	for i := uint64(0); i < 15; i++ {
+		h := &types.Header{Number: big.NewInt(int64(i)), ParentHash: lastHash}
+		lastHash = h.Hash()
+		rawdb.WriteHeader(db.GlobalTable(), db.HeaderTable(), h)
+		rawdb.WriteCanonicalHash(db, lastHash, i)
+	}
+	rawdb.WriteHeadBlockHash(db.GlobalTable(), lastHash)
+
+	backend := &testBackend{db: db}
+	api := NewPublicFilterAPI(backend, false)
+	api.SetLogQueryLimit(5)
+
+	ctx := context.Background()
+
+	// Exact limit (blocks 0..4 => 5 blocks) succeeds.
+	if _, err := api.GetLogs(ctx, FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(4)}); err != nil {
+		t.Fatalf("expected range of 5 blocks to succeed, got %v", err)
+	}
+
+	// Exceeding limit (blocks 0..5 => 6 blocks) fails.
+	if _, err := api.GetLogs(ctx, FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(5)}); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("expected range of 6 blocks to fail with limit error, got %v", err)
+	}
+
+	// Unbounded toBlock ("latest" = 14) with fromBlock = 0 => 15 blocks fails.
+	if _, err := api.GetLogs(ctx, FilterCriteria{FromBlock: big.NewInt(0)}); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("expected 0..latest to fail with limit error, got %v", err)
+	}
+
+	// Single block by hash bypasses range limit.
+	if _, err := api.GetLogs(ctx, FilterCriteria{BlockHash: &lastHash}); err != nil {
+		t.Fatalf("expected BlockHash query to succeed, got %v", err)
+	}
+
+	// GetFilterLogs also enforces the limit.
+	id, err := api.NewFilter(FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(10)})
+	if err != nil {
+		t.Fatalf("NewFilter failed: %v", err)
+	}
+	defer api.UninstallFilter(id)
+	if _, err := api.GetFilterLogs(ctx, id); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("expected GetFilterLogs to fail with limit error, got %v", err)
+	}
+
+	// Limit = 0 disables the check.
+	api.SetLogQueryLimit(0)
+	if _, err := api.GetLogs(ctx, FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(14)}); err != nil {
+		t.Fatalf("expected unlimited GetLogs to succeed, got %v", err)
+	}
+}
+

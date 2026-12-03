@@ -69,6 +69,13 @@ func (s *Server) RegisterName(name string, receiver interface{}) error {
 	return s.services.registerName(name, receiver)
 }
 
+// SetAllowedMethods restricts incoming JSON-RPC calls on this server to the
+// specified exact method names (e.g. "eth_call", "eth_getLogs", "eth_subscribe").
+// Passing nil or an empty slice allows all registered methods.
+func (s *Server) SetAllowedMethods(methods []string) {
+	s.services.setAllowedMethods(methods)
+}
+
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.

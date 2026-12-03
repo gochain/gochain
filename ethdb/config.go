@@ -30,11 +30,15 @@ type Config struct {
 
 	// Per-table LRU cache settings.
 	MaxOpenSegmentCount int `toml:",omitempty"`
+
+	// Minimum number of mutable LDB segments retained per partitioned table before compaction.
+	MinMutableSegmentCount int `toml:",omitempty"`
 }
 
 // NewConfig returns a new instance of Config with defaults set.
 func NewConfig() Config {
 	return Config{
-		MaxOpenSegmentCount: DefaultMaxOpenSegmentCount,
+		MaxOpenSegmentCount:    DefaultMaxOpenSegmentCount,
+		MinMutableSegmentCount: DefaultMinMutableSegmentCount,
 	}
 }

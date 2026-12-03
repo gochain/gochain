@@ -350,6 +350,9 @@ func (n *Node) startHTTP(endpoint string, apis []rpc.API, modules []string, cors
 	}
 	// register apis and create handler stack
 	srv := rpc.NewServer()
+	if len(n.config.RPCAllowMethods) > 0 {
+		srv.SetAllowedMethods(n.config.RPCAllowMethods)
+	}
 	err := RegisterApisFromWhitelist(apis, modules, srv, false)
 	if err != nil {
 		return err
@@ -401,6 +404,9 @@ func (n *Node) startWS(endpoint string, apis []rpc.API, modules []string, wsOrig
 	}
 
 	srv := rpc.NewServer()
+	if len(n.config.RPCAllowMethods) > 0 {
+		srv.SetAllowedMethods(n.config.RPCAllowMethods)
+	}
 	handler := srv.WebsocketHandler(wsOrigins)
 	err := RegisterApisFromWhitelist(apis, modules, srv, exposeAll)
 	if err != nil {
@@ -610,6 +616,12 @@ func (n *Node) OpenDatabase(name string, cache, handles int) (common.Database, e
 		return ethdb.NewMemDatabase(), nil
 	}
 	db := ethdb.NewDB(n.config.resolvePath(name))
+	if n.config.Ethdb.MaxOpenSegmentCount > 0 {
+		db.MaxOpenSegmentCount = n.config.Ethdb.MaxOpenSegmentCount
+	}
+	if n.config.Ethdb.MinMutableSegmentCount > 0 {
+		db.MinMutableSegmentCount = n.config.Ethdb.MinMutableSegmentCount
+	}
 	if err := s3.ConfigureDB(db, n.config.Ethdb); err != nil {
 		return nil, err
 	} else if err := db.Open(); err != nil {

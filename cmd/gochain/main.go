@@ -122,6 +122,7 @@ var (
 		utils.EthdbAccessKeyIDFlag,
 		utils.EthdbSecretAccessKeyFlag,
 		utils.EthdbMaxOpenSegmentCountFlag,
+		utils.EthdbMinMutableSegmentCountFlag,
 		configFileFlag,
 	}
 
@@ -133,6 +134,8 @@ var (
 		utils.RPCGasCapFlag,
 		utils.RPCEVMTimeoutFlag,
 		utils.RPCTxFeeCapFlag,
+		utils.RPCAllowMethodsFlag,
+		utils.RPCLogQueryLimitFlag,
 		utils.WSEnabledFlag,
 		utils.WSListenAddrFlag,
 		utils.WSPortFlag,

@@ -37,8 +37,44 @@ var (
 )
 
 type serviceRegistry struct {
-	mu       sync.Mutex
-	services map[string]service
+	mu             sync.Mutex
+	services       map[string]service
+	allowedMethods map[string]struct{} // nil means all registered methods are allowed
+}
+
+// setAllowedMethods restricts RPC method invocations to the given exact method names.
+// Passing nil or an empty list clears the restriction.
+func (r *serviceRegistry) setAllowedMethods(methods []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(methods) == 0 {
+		r.allowedMethods = nil
+		return
+	}
+	allowed := make(map[string]struct{}, len(methods))
+	for _, m := range methods {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			allowed[m] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		r.allowedMethods = nil
+		return
+	}
+	r.allowedMethods = allowed
+}
+
+// isMethodAllowed returns true if method is permitted by the allowlist (or if no allowlist is set).
+func (r *serviceRegistry) isMethodAllowed(method string) bool {
+	r.mu.Lock()
+	allowed := r.allowedMethods
+	r.mu.Unlock()
+	if len(allowed) == 0 {
+		return true
+	}
+	_, ok := allowed[method]
+	return ok
 }
 
 // service represents a registered object.

@@ -18,6 +18,10 @@ type LDBSegment struct {
 
 	name string
 	path string
+
+	// Optional LevelDB cache/buffer overrides (0 uses defaults).
+	BlockCacheCapacity int
+	WriteBuffer        int
 }
 
 // NewLDBSegment returns a LevelDB-based database segment.
@@ -27,10 +31,18 @@ func NewLDBSegment(name, path string) *LDBSegment {
 
 // Open initializes the underlying segment database.
 func (s *LDBSegment) Open() (err error) {
+	blockCache := s.BlockCacheCapacity
+	if blockCache <= 0 {
+		blockCache = 8 * opt.MiB
+	}
+	writeBuffer := s.WriteBuffer
+	if writeBuffer <= 0 {
+		writeBuffer = 4 * opt.MiB
+	}
 	s.db, err = leveldb.OpenFile(s.path, &opt.Options{
 		OpenFilesCacheCapacity: 16,
-		BlockCacheCapacity:     16 / 2 * opt.MiB,
-		WriteBuffer:            16 / 4 * opt.MiB,
+		BlockCacheCapacity:     blockCache,
+		WriteBuffer:            writeBuffer,
 		Filter:                 filter.NewBloomFilter(10),
 	})
 	return err

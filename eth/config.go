@@ -102,6 +102,10 @@ type Config struct {
 	// send-transaction variants. The unit is ether.
 	RPCTxFeeCap float64
 
+	// RPCLogQueryLimit is the maximum block range allowed in a single
+	// eth_getLogs or eth_getFilterLogs query (0 = unlimited).
+	RPCLogQueryLimit uint64
+
 	// Constantinople block override (TODO: remove after the fork)
 	ConstantinopleOverride *big.Int
 }
