@@ -277,6 +277,11 @@ func TestTable_ConcurrentFileSegmentReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tbl2.Close()
+	for _, seg := range tbl2.SegmentSlice() {
+		if fs, ok := seg.(*ethdb.FileSegment); ok && fs.Data() != nil {
+			t.Fatalf("expected FileSegment %s to remain unopened at startup", fs.Name())
+		}
+	}
 
 	// Concurrent reads across all compacted FileSegments forcing heavy eviction.
 	const goroutines = 16
