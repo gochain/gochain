@@ -47,6 +47,12 @@ func (ctx *ServiceContext) OpenDatabase(name string, cache int, handles int) (co
 		return ethdb.NewMemDatabase(), nil
 	}
 	db := ethdb.NewDB(ctx.config.resolvePath(name))
+	if ctx.config.Ethdb.MaxOpenSegmentCount > 0 {
+		db.MaxOpenSegmentCount = ctx.config.Ethdb.MaxOpenSegmentCount
+	}
+	if ctx.config.Ethdb.MinMutableSegmentCount > 0 {
+		db.MinMutableSegmentCount = ctx.config.Ethdb.MinMutableSegmentCount
+	}
 	if err := s3.ConfigureDB(db, ctx.config.Ethdb); err != nil {
 		return nil, err
 	}

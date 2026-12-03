@@ -220,3 +220,64 @@ func TestServerBatchResponseMaxSize(t *testing.T) {
 	}
 }
 
+func TestServerAllowedMethods(t *testing.T) {
+	server := newTestServer()
+	defer server.Stop()
+	server.SetAllowedMethods([]string{"test_noArgsRets", " test_echo "})
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go server.ServeCodec(NewCodec(serverConn), 0)
+
+	readbuf := bufio.NewReader(clientConn)
+	send := func(req string) string {
+		t.Helper()
+		clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(clientConn, req+"\n"); err != nil {
+			t.Fatalf("write error: %v", err)
+		}
+		clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := readbuf.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read error: %v", err)
+		}
+		return strings.TrimRight(resp, "\r\n")
+	}
+
+	// Allowed method succeeds.
+	if resp := send(`{"jsonrpc":"2.0","id":1,"method":"test_noArgsRets"}`); strings.Contains(resp, `"error"`) {
+		t.Fatalf("expected allowed method to succeed, got %s", resp)
+	}
+
+	// Disallowed method returns -32601 method not found.
+	if resp := send(`{"jsonrpc":"2.0","id":2,"method":"test_callMeBack"}`); !strings.Contains(resp, `-32601`) {
+		t.Fatalf("expected disallowed method to return -32601, got %s", resp)
+	}
+
+	// Disallowed subscription returns -32601.
+	if resp := send(`{"jsonrpc":"2.0","id":3,"method":"nftest_subscribe","params":["someSubscription",1,2]}`); !strings.Contains(resp, `-32601`) {
+		t.Fatalf("expected disallowed subscription to return -32601, got %s", resp)
+	}
+
+	// Batch containing one allowed and one disallowed method enforces per-call filtering.
+	batchResp := send(`[{"jsonrpc":"2.0","id":4,"method":"test_noArgsRets"},{"jsonrpc":"2.0","id":5,"method":"test_callMeBack"}]`)
+	if !strings.Contains(batchResp, `"id":4,"result":null`) {
+		t.Fatalf("expected allowed call in batch to succeed, got %s", batchResp)
+	}
+	if !strings.Contains(batchResp, `"id":5,"error":{"code":-32601`) {
+		t.Fatalf("expected disallowed call in batch to fail with -32601, got %s", batchResp)
+	}
+
+	// Allowing *_subscribe automatically permits matching *_unsubscribe.
+	server.SetAllowedMethods([]string{"nftest_subscribe"})
+	subResp := send(`{"jsonrpc":"2.0","id":6,"method":"nftest_subscribe","params":["someSubscription",0,2]}`)
+	if strings.Contains(subResp, `"error"`) {
+		t.Fatalf("expected allowed subscribe to succeed, got %s", subResp)
+	}
+	unsubResp := send(`{"jsonrpc":"2.0","id":7,"method":"nftest_unsubscribe","params":["0x1"]}`)
+	if !strings.Contains(unsubResp, `"id":7`) || strings.Contains(unsubResp, `-32601`) {
+		t.Fatalf("expected matching unsubscribe to be auto-allowed, got %s", unsubResp)
+	}
+}
+
+

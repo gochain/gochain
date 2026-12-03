@@ -22,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/gochain/gochain/v5/ethdb"
 )
 
 // Tests that databases are correctly created persistent or ephemeral based on
@@ -38,10 +40,27 @@ func TestContextDatabases(t *testing.T) {
 		t.Fatalf("non-created database already exists")
 	}
 	// Request the opening/creation of a database and ensure it persists to disk
-	ctx := &ServiceContext{config: &Config{Name: "unit-test", DataDir: dir}}
+	ctx := &ServiceContext{config: &Config{
+		Name:    "unit-test",
+		DataDir: dir,
+		Ethdb: ethdb.Config{
+			MaxOpenSegmentCount:    7,
+			MinMutableSegmentCount: 3,
+		},
+	}}
 	db, err := ctx.OpenDatabase("persistent", 0, 0)
 	if err != nil {
 		t.Fatalf("failed to open persistent database: %v", err)
+	}
+	edb, ok := db.(*ethdb.DB)
+	if !ok {
+		t.Fatalf("expected *ethdb.DB, got %T", db)
+	}
+	if edb.MaxOpenSegmentCount != 7 {
+		t.Fatalf("MaxOpenSegmentCount = %d, want 7", edb.MaxOpenSegmentCount)
+	}
+	if edb.MinMutableSegmentCount != 3 {
+		t.Fatalf("MinMutableSegmentCount = %d, want 3", edb.MinMutableSegmentCount)
 	}
 	db.Close()
 

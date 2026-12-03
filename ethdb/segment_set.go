@@ -1,22 +1,39 @@
 package ethdb
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"sync"
 
 	"github.com/gochain/gochain/v5/log"
-	lru "github.com/hashicorp/golang-lru"
-	"golang.org/x/sync/semaphore"
 )
 
-// SegmentSet represents a set of segments.
-type SegmentSet struct {
-	mu       sync.RWMutex
-	segments map[string]Segment // all segments
+type segmentEntry struct {
+	segment        Segment
+	opened         bool
+	refs           int
+	opening        bool
+	openCh         chan struct{}
+	openErr        error
+	closing        bool
+	closeCh        chan struct{}
+	closeOnRelease bool
+	removed        bool
+	lruElem        *list.Element
+}
 
-	semaphore *semaphore.Weighted // cache semaphore
-	cache     *lru.Cache          // opened segments
+// SegmentSet represents a set of immutable segments with bounded lazy open/close
+// and per-segment reference counting so an actively read segment is never evicted
+// or unmapped while in use.
+type SegmentSet struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	maxOpenCount int
+	openCount    int
+	segments     map[string]*segmentEntry
+	bySegment    map[Segment]*segmentEntry
+	idleLRU      *list.List // front = MRU, back = LRU; only opened && refs == 0 entries
 }
 
 // NewSegmentSet returns a new instance of SegmentSet.
@@ -26,26 +43,38 @@ func NewSegmentSet(maxOpenCount int) *SegmentSet {
 	}
 
 	ss := &SegmentSet{
-		semaphore: semaphore.NewWeighted(int64(maxOpenCount)),
-		segments:  make(map[string]Segment),
+		maxOpenCount: maxOpenCount,
+		segments:     make(map[string]*segmentEntry),
+		bySegment:    make(map[Segment]*segmentEntry),
+		idleLRU:      list.New(),
 	}
-	ss.cache, _ = lru.NewWithEvict(maxOpenCount, ss.onEvicted)
+	ss.cond = sync.NewCond(&ss.mu)
 	return ss
 }
 
 // Len returns the number of segments in the set.
 func (ss *SegmentSet) Len() int {
-	ss.mu.RLock()
+	ss.mu.Lock()
 	n := len(ss.segments)
-	ss.mu.RUnlock()
+	ss.mu.Unlock()
+	return n
+}
+
+// OpenCount returns the number of currently open (or opening/closing) segments.
+func (ss *SegmentSet) OpenCount() int {
+	ss.mu.Lock()
+	n := ss.openCount
+	ss.mu.Unlock()
 	return n
 }
 
 // Add adds s to the set.
 func (ss *SegmentSet) Add(s Segment) {
 	ss.mu.Lock()
-	ss.segments[s.Name()] = s
-	ss.mu.Unlock()
+	defer ss.mu.Unlock()
+	e := &segmentEntry{segment: s}
+	ss.segments[s.Name()] = e
+	ss.bySegment[s] = e
 }
 
 // Contains returns true if name is in the set.
@@ -56,67 +85,252 @@ func (ss *SegmentSet) Contains(name string) bool {
 	return ok
 }
 
-// Remove removes the segment with the given name from the set.
+// Remove removes the segment with the given name from the set and closes it
+// once no callers hold a reference.
 func (ss *SegmentSet) Remove(ctx context.Context, name string) {
 	ss.mu.Lock()
-	delete(ss.segments, name)
-	ss.mu.Unlock()
-
-	if ss.semaphore.Acquire(ctx, 1) != nil {
-		return // cache Purge will Remove this segment
+	e, ok := ss.segments[name]
+	if !ok {
+		ss.mu.Unlock()
+		return
 	}
-	ss.cache.Remove(name)
-	ss.semaphore.Release(1)
+	delete(ss.segments, name)
+	e.removed = true
+
+	if e.opened && e.refs == 0 && !e.closing {
+		if e.lruElem != nil {
+			ss.idleLRU.Remove(e.lruElem)
+			e.lruElem = nil
+		}
+		e.opened = false
+		e.closing = true
+		e.closeCh = make(chan struct{})
+		ss.mu.Unlock()
+
+		if err := e.segment.Close(); err != nil {
+			log.Error("Failed to close removed segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
+		}
+
+		ss.mu.Lock()
+		e.closing = false
+		close(e.closeCh)
+		ss.openCount--
+		delete(ss.bySegment, e.segment)
+		ss.cond.Broadcast()
+		ss.mu.Unlock()
+		return
+	}
+
+	if !e.opened && !e.opening && !e.closing && e.refs == 0 {
+		delete(ss.bySegment, e.segment)
+	}
+	ss.cond.Broadcast()
+	ss.mu.Unlock()
 }
 
-// Acquire returns a segment by name from the set and adds increments the semaphore.
+// Acquire returns a segment by name from the set and increments its reference count.
 // If the segment is unopened then it is opened before returning. If a segment
-// is successfully retruns then Release() must always be called by the caller.
+// is successfully returned then Release(s) must always be called by the caller.
 func (ss *SegmentSet) Acquire(name string) (Segment, error) {
-	ss.semaphore.Acquire(context.Background(), 1)
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
 
-	// Fetch from open segment cache first.
-	if s, ok := ss.cache.Get(name); ok {
-		return s.(Segment), nil
-	}
+	for {
+		e := ss.segments[name]
+		if e == nil {
+			return nil, nil
+		}
 
-	// Attempt to fetch from set of all segments.
-	ss.mu.RLock()
-	s := ss.segments[name]
-	ss.mu.RUnlock()
-	if s == nil {
-		ss.semaphore.Release(1)
-		return nil, nil
-	}
+		// Fast path: already open.
+		if e.opened {
+			if e.lruElem != nil {
+				ss.idleLRU.Remove(e.lruElem)
+				e.lruElem = nil
+			}
+			e.refs++
+			return e.segment, nil
+		}
 
-	// Open and add to cache.
-	if s, ok := s.(interface {
-		Open() error
-	}); ok {
-		if err := s.Open(); err != nil {
-			ss.semaphore.Release(1)
+		// Wait if another goroutine is currently opening this segment.
+		if e.opening {
+			ch := e.openCh
+			ss.mu.Unlock()
+			<-ch
+			ss.mu.Lock()
+			if e.openCh == ch && !e.opened && e.openErr != nil {
+				return nil, e.openErr
+			}
+			continue
+		}
+
+		// Wait if this segment is currently being closed/evicted.
+		if e.closing {
+			ch := e.closeCh
+			ss.mu.Unlock()
+			<-ch
+			ss.mu.Lock()
+			continue
+		}
+
+		// Need a free open slot. Evict an idle (refs == 0) segment if full.
+		if ss.openCount >= ss.maxOpenCount {
+			if ss.idleLRU.Len() > 0 {
+				back := ss.idleLRU.Back()
+				victim := back.Value.(*segmentEntry)
+				ss.idleLRU.Remove(back)
+				victim.lruElem = nil
+				victim.opened = false
+				victim.closing = true
+				victim.closeCh = make(chan struct{})
+				ss.mu.Unlock()
+
+				closeOrPurgeSegment(victim.segment)
+
+				ss.mu.Lock()
+				victim.closing = false
+				close(victim.closeCh)
+				ss.openCount--
+				if victim.removed {
+					delete(ss.bySegment, victim.segment)
+				}
+				ss.cond.Broadcast()
+				continue
+			}
+			// All maxOpenCount segments are currently actively referenced or transitioning.
+			ss.cond.Wait()
+			continue
+		}
+
+		// Reserve an open slot and open outside the lock.
+		ss.openCount++
+		e.opening = true
+		e.openCh = make(chan struct{})
+		e.openErr = nil
+		ss.mu.Unlock()
+
+		var err error
+		if opener, ok := e.segment.(interface {
+			Open() error
+		}); ok {
+			err = opener.Open()
+		}
+
+		ss.mu.Lock()
+		e.opening = false
+		e.openErr = err
+		close(e.openCh)
+
+		if err != nil {
+			ss.openCount--
+			if e.removed {
+				delete(ss.bySegment, e.segment)
+			}
+			ss.cond.Broadcast()
 			return nil, err
 		}
+
+		if e.removed {
+			e.closing = true
+			e.closeCh = make(chan struct{})
+			ss.mu.Unlock()
+
+			if cerr := e.segment.Close(); cerr != nil {
+				log.Error("Failed to close removed segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", cerr)
+			}
+
+			ss.mu.Lock()
+			e.closing = false
+			close(e.closeCh)
+			ss.openCount--
+			delete(ss.bySegment, e.segment)
+			ss.cond.Broadcast()
+			return nil, nil
+		}
+
+		e.opened = true
+		e.refs = 1
+		ss.cond.Broadcast()
+		return e.segment, nil
 	}
-	ss.cache.Add(name, s)
-
-	return s, nil
 }
 
-// Release decrements the semaphore on the set.
-func (ss *SegmentSet) Release() {
-	ss.semaphore.Release(1)
+// Release decrements the reference count for a previously acquired segment.
+// Once its reference count reaches zero it becomes eligible for LRU eviction.
+func (ss *SegmentSet) Release(s Segment) {
+	ss.release(s, false)
 }
 
-func (ss *SegmentSet) onEvicted(key, value interface{}) {
-	ss.mu.Lock()
-	s := ss.segments[key.(string)]
-	ss.mu.Unlock()
+// ReleaseAndClose decrements the reference count for a previously acquired segment
+// and ensures it is closed (rather than returned to the idle cache) once its
+// reference count reaches zero. Use this when the caller may have closed or
+// invalidated the segment (e.g. on a failed uncompaction).
+func (ss *SegmentSet) ReleaseAndClose(s Segment) {
+	ss.release(s, true)
+}
 
+func (ss *SegmentSet) release(s Segment, forceClose bool) {
 	if s == nil {
 		return
 	}
 
+	ss.mu.Lock()
+	e, ok := ss.bySegment[s]
+	if !ok || e.refs <= 0 {
+		ss.mu.Unlock()
+		return
+	}
+	if forceClose {
+		e.closeOnRelease = true
+	}
+	e.refs--
+	if e.refs > 0 {
+		ss.mu.Unlock()
+		return
+	}
+
+	if e.removed || e.closeOnRelease {
+		e.closeOnRelease = false
+		if e.opened && !e.closing {
+			if e.lruElem != nil {
+				ss.idleLRU.Remove(e.lruElem)
+				e.lruElem = nil
+			}
+			e.opened = false
+			e.closing = true
+			e.closeCh = make(chan struct{})
+			ss.mu.Unlock()
+
+			if err := e.segment.Close(); err != nil {
+				log.Error("Failed to close released segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
+			}
+
+			ss.mu.Lock()
+			e.closing = false
+			close(e.closeCh)
+			ss.openCount--
+			if e.removed {
+				delete(ss.bySegment, e.segment)
+			}
+			ss.cond.Broadcast()
+			ss.mu.Unlock()
+			return
+		}
+		if e.removed && !e.opening && !e.closing {
+			delete(ss.bySegment, e.segment)
+		}
+		ss.cond.Broadcast()
+		ss.mu.Unlock()
+		return
+	}
+
+	if e.opened && e.lruElem == nil {
+		e.lruElem = ss.idleLRU.PushFront(e)
+	}
+	ss.cond.Broadcast()
+	ss.mu.Unlock()
+}
+
+func closeOrPurgeSegment(s Segment) {
 	var err error
 	var action string
 	switch s := s.(type) {
@@ -138,19 +352,52 @@ func (ss *SegmentSet) onEvicted(key, value interface{}) {
 
 func (ss *SegmentSet) Close() error {
 	ss.mu.Lock()
-	ss.segments = map[string]Segment{}
+	var toClose []*segmentEntry
+	for name, e := range ss.segments {
+		delete(ss.segments, name)
+		e.removed = true
+		if e.opened && e.refs == 0 && !e.closing {
+			if e.lruElem != nil {
+				ss.idleLRU.Remove(e.lruElem)
+				e.lruElem = nil
+			}
+			e.opened = false
+			e.closing = true
+			e.closeCh = make(chan struct{})
+			toClose = append(toClose, e)
+		} else if !e.opened && !e.opening && !e.closing && e.refs == 0 {
+			delete(ss.bySegment, e.segment)
+		}
+	}
+	ss.cond.Broadcast()
 	ss.mu.Unlock()
-	// Evict all
-	ss.cache.Purge()
+
+	for _, e := range toClose {
+		closeOrPurgeSegment(e.segment)
+	}
+
+	if len(toClose) > 0 {
+		ss.mu.Lock()
+		for _, e := range toClose {
+			e.closing = false
+			close(e.closeCh)
+			ss.openCount--
+			delete(ss.bySegment, e.segment)
+		}
+		ss.cond.Broadcast()
+		ss.mu.Unlock()
+	}
 	return nil
 }
 
 // Slice returns a slice of all segments.
 func (ss *SegmentSet) Slice() []Segment {
+	ss.mu.Lock()
 	a := make([]Segment, 0, len(ss.segments))
-	for _, s := range ss.segments {
-		a = append(a, s)
+	for _, e := range ss.segments {
+		a = append(a, e.segment)
 	}
+	ss.mu.Unlock()
 	SortSegments(a)
 	return a
 }

@@ -71,6 +71,9 @@ func NewFileSegment(name, path string) *FileSegment {
 
 // Open opens and initializes the file segment.
 func (s *FileSegment) Open() error {
+	if s.data != nil {
+		return nil
+	}
 	file, err := os.Open(s.path)
 	if err != nil {
 		log.Error("Cannot open file segment", "path", s.path, "err", err)
@@ -83,6 +86,7 @@ func (s *FileSegment) Open() error {
 	if err != nil {
 		log.Error("Cannot mmap file segment", "path", s.path, "err", err)
 		file.Close()
+		s.file = nil
 		return err
 	}
 	s.data = []byte(data)
@@ -311,24 +315,19 @@ func (o *FileSegmentOpener) ListSegmentNames(path, table string) ([]string, erro
 	return keys, nil
 }
 
-// OpenSegment returns an initialized and opened segment.
+// OpenSegment returns an initialized segment that will be opened lazily on Acquire.
 func (o *FileSegmentOpener) OpenSegment(table, name, path string) (Segment, error) {
-	// Determine the segment file type.
-	typ, err := SegmentFileType(path)
+	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-
-	switch typ {
-	case SegmentETH1:
-		segment := NewFileSegment(name, path)
-		if err := segment.Open(); err != nil {
-			return nil, err
-		}
-		return segment, nil
-	default:
+	if fi.IsDir() {
 		return nil, ErrSegmentTypeUnknown
 	}
+	if fi.Size() < int64(FileSegmentHeaderSize) {
+		return nil, ErrInvalidSegmentType
+	}
+	return NewFileSegment(name, path), nil
 }
 
 // FileSegmentCompactor locally compacts LDB segments into file segments.
@@ -340,6 +339,7 @@ func NewFileSegmentCompactor() *FileSegmentCompactor {
 }
 
 // CompactSegment compacts an LDB segment into a file segment.
+// The returned FileSegment is left unopened so SegmentSet opens it lazily on demand.
 func (c *FileSegmentCompactor) CompactSegment(ctx context.Context, table string, s *LDBSegment) (Segment, error) {
 	tmpPath := s.Path() + ".tmp"
 	if err := c.CompactSegmentTo(ctx, s, tmpPath); err != nil {
@@ -350,12 +350,7 @@ func (c *FileSegmentCompactor) CompactSegment(ctx context.Context, table string,
 		return nil, err
 	}
 
-	// Reopen as file segment.
-	newSegment := NewFileSegment(s.Name(), s.Path())
-	if err := newSegment.Open(); err != nil {
-		return nil, err
-	}
-	return newSegment, nil
+	return NewFileSegment(s.Name(), s.Path()), nil
 }
 
 // CompactSegmentTo compacts an LDB segment to a specified path.

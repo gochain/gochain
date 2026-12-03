@@ -284,7 +284,7 @@ func (gc *GoChain) APIs() []rpc.API {
 		}, {
 			Namespace: "eth",
 			Version:   "1.0",
-			Service:   filters.NewPublicFilterAPI(gc.ApiBackend, false),
+			Service:   gc.newPublicFilterAPI(),
 			Public:    true,
 		}, {
 			Namespace: "admin",
@@ -306,6 +306,12 @@ func (gc *GoChain) APIs() []rpc.API {
 			Public:    true,
 		},
 	}...)
+}
+
+func (gc *GoChain) newPublicFilterAPI() *filters.PublicFilterAPI {
+	api := filters.NewPublicFilterAPI(gc.ApiBackend, false)
+	api.SetLogQueryLimit(gc.config.RPCLogQueryLimit)
+	return api
 }
 
 func (gc *GoChain) ResetWithGenesisBlock(gb *types.Block) {

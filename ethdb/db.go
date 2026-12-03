@@ -36,11 +36,19 @@ const (
 	DefaultPartitionSize = 1024
 
 	// DefaultMinMutableSegmentCount is the minimum number of mutable segments on a given table.
-	DefaultMinMutableSegmentCount = 40
+	DefaultMinMutableSegmentCount = 4
 
 	// DefaultMinCompactionAge is the minimum age after creation before an LDB
 	// segment can be compacted into a file segment.
 	DefaultMinCompactionAge = 1 * time.Minute
+
+	// PartitionedLDBBlockCache is the LevelDB block cache size for partitioned
+	// (body/header/receipt) mutable segments, which each hold only PartitionSize blocks.
+	PartitionedLDBBlockCache = 2 * 1024 * 1024
+
+	// PartitionedLDBWriteBuffer is the LevelDB write buffer size for partitioned
+	// (body/header/receipt) mutable segments.
+	PartitionedLDBWriteBuffer = 1 * 1024 * 1024
 )
 
 // DB is the top-level database and contains a mixture of LevelDB & File storage layers.
@@ -60,6 +68,9 @@ type DB struct {
 	// Maximum number of segments that can be opened at once.
 	MaxOpenSegmentCount int
 
+	// Minimum number of mutable LDB segments kept per partitioned table.
+	MinMutableSegmentCount int
+
 	// Age before LDB segment can be compacted to a file segment.
 	MinCompactionAge time.Duration
 
@@ -70,12 +81,13 @@ type DB struct {
 // NewDB returns a new instance of DB.
 func NewDB(path string) *DB {
 	return &DB{
-		Path:                path,
-		PartitionSize:       DefaultPartitionSize,
-		MaxOpenSegmentCount: DefaultMaxOpenSegmentCount,
-		MinCompactionAge:    DefaultMinCompactionAge,
-		SegmentOpener:       NewFileSegmentOpener(),
-		SegmentCompactor:    NewFileSegmentCompactor(),
+		Path:                   path,
+		PartitionSize:          DefaultPartitionSize,
+		MaxOpenSegmentCount:    DefaultMaxOpenSegmentCount,
+		MinMutableSegmentCount: DefaultMinMutableSegmentCount,
+		MinCompactionAge:       DefaultMinCompactionAge,
+		SegmentOpener:          NewFileSegmentOpener(),
+		SegmentCompactor:       NewFileSegmentCompactor(),
 	}
 }
 
@@ -97,10 +109,17 @@ func (db *DB) Open() error {
 	db.receipt = NewTable("receipt", db.TablePath("receipt"), NewBlockNumberPartitioner(db.PartitionSize))
 
 	for _, tbl := range db.Tables() {
-		// Allow 100x header files since they are small.
+		// Allow 10x header files since they are smaller and queried frequently.
 		tbl.MaxOpenSegmentCount = db.MaxOpenSegmentCount
 		if tbl.Name == "header" {
-			tbl.MaxOpenSegmentCount *= 100
+			tbl.MaxOpenSegmentCount *= 10
+		}
+		if db.MinMutableSegmentCount > 0 {
+			tbl.MinMutableSegmentCount = db.MinMutableSegmentCount
+		}
+		if tbl.Name != "global" {
+			tbl.LDBBlockCacheCapacity = PartitionedLDBBlockCache
+			tbl.LDBWriteBuffer = PartitionedLDBWriteBuffer
 		}
 
 		tbl.MinCompactionAge = db.MinCompactionAge

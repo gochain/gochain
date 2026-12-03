@@ -395,6 +395,15 @@ var (
 		Usage: "Sets a cap on transaction fee (in ether) that can be sent via the RPC APIs (0 = no cap)",
 		Value: eth.DefaultConfig.RPCTxFeeCap,
 	}
+	RPCAllowMethodsFlag = cli.StringFlag{
+		Name:  "rpc.allowmethods",
+		Usage: "Comma separated list of exact JSON-RPC methods allowed over HTTP/WS (empty = all enabled API methods)",
+	}
+	RPCLogQueryLimitFlag = cli.Uint64Flag{
+		Name:  "rpc.logquerylimit",
+		Usage: "Maximum block range allowed in a single eth_getLogs / eth_getFilterLogs query (0 = unlimited)",
+		Value: eth.DefaultConfig.RPCLogQueryLimit,
+	}
 	IPCDisabledFlag = cli.BoolFlag{
 		Name:  "ipcdisable",
 		Usage: "Disable the IPC-RPC server",
@@ -529,6 +538,10 @@ var (
 		Name:  "ethdb.maxopensegmentcount",
 		Usage: "Ethdb per-table open segment count.",
 	}
+	EthdbMinMutableSegmentCountFlag = cli.IntFlag{
+		Name:  "ethdb.minmutablesegmentcount",
+		Usage: "Ethdb minimum mutable LDB segment count retained per partitioned table before compaction.",
+	}
 )
 
 // MakeDataDir retrieves the currently requested data directory, terminating
@@ -627,6 +640,10 @@ func setHTTP(ctx *cli.Context, cfg *node.Config) {
 	}
 	if ctx.GlobalIsSet(RPCApiFlag.Name) {
 		cfg.HTTPModules = splitAndTrim(ctx.GlobalString(RPCApiFlag.Name))
+	}
+
+	if ctx.GlobalIsSet(RPCAllowMethodsFlag.Name) {
+		cfg.RPCAllowMethods = splitAndTrim(ctx.GlobalString(RPCAllowMethodsFlag.Name))
 	}
 
 	cfg.HTTPVirtualHosts = splitAndTrim(ctx.GlobalString(RPCVirtualHostsFlag.Name))
@@ -934,6 +951,9 @@ func setEthdb(ctx *cli.Context, cfg *ethdb.Config) {
 	if ctx.GlobalIsSet(EthdbMaxOpenSegmentCountFlag.Name) {
 		cfg.MaxOpenSegmentCount = ctx.GlobalInt(EthdbMaxOpenSegmentCountFlag.Name)
 	}
+	if ctx.GlobalIsSet(EthdbMinMutableSegmentCountFlag.Name) {
+		cfg.MinMutableSegmentCount = ctx.GlobalInt(EthdbMinMutableSegmentCountFlag.Name)
+	}
 }
 
 // CheckExclusive verifies that only a single instance of the provided flags was
@@ -1051,6 +1071,9 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 	}
 	if ctx.GlobalIsSet(RPCTxFeeCapFlag.Name) {
 		cfg.RPCTxFeeCap = ctx.GlobalFloat64(RPCTxFeeCapFlag.Name)
+	}
+	if ctx.GlobalIsSet(RPCLogQueryLimitFlag.Name) {
+		cfg.RPCLogQueryLimit = ctx.GlobalUint64(RPCLogQueryLimitFlag.Name)
 	}
 
 	// Override any default configs for hard coded networks.

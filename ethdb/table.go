@@ -32,6 +32,10 @@ type Table struct {
 	// Maximum number of segments that can be opened at once.
 	MaxOpenSegmentCount int
 
+	// Optional LevelDB cache/buffer overrides for mutable LDB segments (0 uses defaults).
+	LDBBlockCacheCapacity int
+	LDBWriteBuffer        int
+
 	SegmentOpener    SegmentOpener
 	SegmentCompactor SegmentCompactor
 }
@@ -70,30 +74,25 @@ func (t *Table) Open() error {
 	for _, name := range names {
 		path := filepath.Join(t.Path, name)
 
-		// Determine the segment file type.
-		typ, err := SegmentFileType(path)
-		if err == ErrInvalidSegmentType {
-			log.Warn("Invalid segment type, skipping", "path", path, "name", name, "err", err)
-			continue
-		} else if err != nil && !os.IsNotExist(err) {
+		// Determine if this is an existing LDB directory or an immutable/remote segment.
+		fi, err := os.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 
 		// Open appropriate segment type.
-		switch typ {
-		case SegmentLDB1:
-			ldbSegment := NewLDBSegment(name, path)
+		if err == nil && fi.IsDir() {
+			ldbSegment := t.newLDBSegment(name, path)
 			if err := ldbSegment.Open(); err != nil {
 				log.Error("Cannot open ldb segment", "path", path, "name", name, "err", err)
 				t.Close()
 				return err
 			}
 			t.ldbSegments[name] = ldbSegment
-
-		default:
+		} else {
 			segment, err := t.SegmentOpener.OpenSegment(t.Name, name, path)
-			if err == ErrSegmentTypeUnknown {
-				log.Info("unknown segment type, skipping", "filename", name)
+			if err == ErrInvalidSegmentType || err == ErrSegmentTypeUnknown {
+				log.Warn("Invalid or unknown segment type, skipping", "path", path, "table", t.Name, "name", name, "err", err)
 				continue
 			} else if err != nil {
 				log.Error("Cannot open ethdb segment", "path", path, "table", t.Name, "name", name, "err", err)
@@ -160,7 +159,7 @@ func (t *Table) ReleaseSegment(s Segment) {
 	case *LDBSegment:
 		return
 	default:
-		t.segments.Release()
+		t.segments.Release(s)
 	}
 }
 
@@ -238,7 +237,7 @@ func (t *Table) CreateSegmentIfNotExists(ctx context.Context, name string) (*LDB
 	}
 
 	// Create new mutable segment.
-	ldbSegment := NewLDBSegment(name, t.SegmentPath(name))
+	ldbSegment := t.newLDBSegment(name, t.SegmentPath(name))
 	if err := ldbSegment.Open(); err != nil {
 		return nil, err
 	}
@@ -254,6 +253,13 @@ func (t *Table) CreateSegmentIfNotExists(ctx context.Context, name string) (*LDB
 	}
 
 	return ldbSegment, nil
+}
+
+func (t *Table) newLDBSegment(name, path string) *LDBSegment {
+	s := NewLDBSegment(name, path)
+	s.BlockCacheCapacity = t.LDBBlockCacheCapacity
+	s.WriteBuffer = t.LDBWriteBuffer
+	return s
 }
 
 // Has returns true if key exists in the table.
@@ -364,9 +370,8 @@ func (t *Table) uncompact(ctx context.Context, name string) (*LDBSegment, error)
 	if err != nil {
 		return nil, err
 	}
-	defer t.segments.Release()
-
 	ldbSegment, err := t.SegmentCompactor.UncompactSegment(ctx, t.Name, s)
+	t.segments.ReleaseAndClose(s)
 	if err != nil {
 		return nil, err
 	}
