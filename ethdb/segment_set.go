@@ -10,16 +10,17 @@ import (
 )
 
 type segmentEntry struct {
-	segment Segment
-	opened  bool
-	refs    int
-	opening bool
-	openCh  chan struct{}
-	openErr error
-	closing bool
-	closeCh chan struct{}
-	removed bool
-	lruElem *list.Element
+	segment        Segment
+	opened         bool
+	refs           int
+	opening        bool
+	openCh         chan struct{}
+	openErr        error
+	closing        bool
+	closeCh        chan struct{}
+	closeOnRelease bool
+	removed        bool
+	lruElem        *list.Element
 }
 
 // SegmentSet represents a set of immutable segments with bounded lazy open/close
@@ -256,6 +257,18 @@ func (ss *SegmentSet) Acquire(name string) (Segment, error) {
 // Release decrements the reference count for a previously acquired segment.
 // Once its reference count reaches zero it becomes eligible for LRU eviction.
 func (ss *SegmentSet) Release(s Segment) {
+	ss.release(s, false)
+}
+
+// ReleaseAndClose decrements the reference count for a previously acquired segment
+// and ensures it is closed (rather than returned to the idle cache) once its
+// reference count reaches zero. Use this when the caller may have closed or
+// invalidated the segment (e.g. on a failed uncompaction).
+func (ss *SegmentSet) ReleaseAndClose(s Segment) {
+	ss.release(s, true)
+}
+
+func (ss *SegmentSet) release(s Segment, forceClose bool) {
 	if s == nil {
 		return
 	}
@@ -266,33 +279,43 @@ func (ss *SegmentSet) Release(s Segment) {
 		ss.mu.Unlock()
 		return
 	}
+	if forceClose {
+		e.closeOnRelease = true
+	}
 	e.refs--
 	if e.refs > 0 {
 		ss.mu.Unlock()
 		return
 	}
 
-	if e.removed {
+	if e.removed || e.closeOnRelease {
+		e.closeOnRelease = false
 		if e.opened && !e.closing {
+			if e.lruElem != nil {
+				ss.idleLRU.Remove(e.lruElem)
+				e.lruElem = nil
+			}
 			e.opened = false
 			e.closing = true
 			e.closeCh = make(chan struct{})
 			ss.mu.Unlock()
 
 			if err := e.segment.Close(); err != nil {
-				log.Error("Failed to close removed segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
+				log.Error("Failed to close released segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
 			}
 
 			ss.mu.Lock()
 			e.closing = false
 			close(e.closeCh)
 			ss.openCount--
-			delete(ss.bySegment, e.segment)
+			if e.removed {
+				delete(ss.bySegment, e.segment)
+			}
 			ss.cond.Broadcast()
 			ss.mu.Unlock()
 			return
 		}
-		if !e.opening && !e.closing {
+		if e.removed && !e.opening && !e.closing {
 			delete(ss.bySegment, e.segment)
 		}
 		ss.cond.Broadcast()
@@ -302,59 +325,6 @@ func (ss *SegmentSet) Release(s Segment) {
 
 	if e.opened && e.lruElem == nil {
 		e.lruElem = ss.idleLRU.PushFront(e)
-	}
-	ss.cond.Broadcast()
-	ss.mu.Unlock()
-}
-
-// ReleaseAndClose decrements the reference count for a previously acquired segment
-// and ensures it is closed (rather than returned to the idle cache) once its
-// reference count reaches zero. Use this when the caller may have closed or
-// invalidated the segment (e.g. on a failed uncompaction).
-func (ss *SegmentSet) ReleaseAndClose(s Segment) {
-	if s == nil {
-		return
-	}
-
-	ss.mu.Lock()
-	e, ok := ss.bySegment[s]
-	if !ok || e.refs <= 0 {
-		ss.mu.Unlock()
-		return
-	}
-	e.refs--
-	if e.refs > 0 {
-		ss.mu.Unlock()
-		return
-	}
-
-	if e.opened && !e.closing {
-		if e.lruElem != nil {
-			ss.idleLRU.Remove(e.lruElem)
-			e.lruElem = nil
-		}
-		e.opened = false
-		e.closing = true
-		e.closeCh = make(chan struct{})
-		ss.mu.Unlock()
-
-		if err := e.segment.Close(); err != nil {
-			log.Error("Failed to close released segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
-		}
-
-		ss.mu.Lock()
-		e.closing = false
-		close(e.closeCh)
-		ss.openCount--
-		if e.removed {
-			delete(ss.bySegment, e.segment)
-		}
-		ss.cond.Broadcast()
-		ss.mu.Unlock()
-		return
-	}
-	if e.removed && !e.opening && !e.closing {
-		delete(ss.bySegment, e.segment)
 	}
 	ss.cond.Broadcast()
 	ss.mu.Unlock()

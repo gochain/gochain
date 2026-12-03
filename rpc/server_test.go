@@ -270,12 +270,12 @@ func TestServerAllowedMethods(t *testing.T) {
 
 	// Allowing *_subscribe automatically permits matching *_unsubscribe.
 	server.SetAllowedMethods([]string{"nftest_subscribe"})
-	subResp := send(`{"jsonrpc":"2.0","id":6,"method":"nftest_subscribe","params":["someSubscription",1,2]}`)
+	subResp := send(`{"jsonrpc":"2.0","id":6,"method":"nftest_subscribe","params":["someSubscription",0,2]}`)
 	if strings.Contains(subResp, `"error"`) {
 		t.Fatalf("expected allowed subscribe to succeed, got %s", subResp)
 	}
 	unsubResp := send(`{"jsonrpc":"2.0","id":7,"method":"nftest_unsubscribe","params":["0x1"]}`)
-	if strings.Contains(unsubResp, `-32601`) {
+	if !strings.Contains(unsubResp, `"id":7`) || strings.Contains(unsubResp, `-32601`) {
 		t.Fatalf("expected matching unsubscribe to be auto-allowed, got %s", unsubResp)
 	}
 }
