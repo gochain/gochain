@@ -371,11 +371,10 @@ func (t *Table) uncompact(ctx context.Context, name string) (*LDBSegment, error)
 		return nil, err
 	}
 	ldbSegment, err := t.SegmentCompactor.UncompactSegment(ctx, t.Name, s)
+	t.segments.ReleaseAndClose(s)
 	if err != nil {
-		t.segments.ReleaseAndClose(s)
 		return nil, err
 	}
-	t.segments.Release(s)
 	t.ldbSegments[name] = ldbSegment
 	t.segments.Remove(ctx, name)
 
