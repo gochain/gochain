@@ -72,6 +72,11 @@ func TestCompleteKeywords(t *testing.T) {
 		{
 			input: "x.gazonk.",
 			want: []string{
+				"x.gazonk.__defineGetter__",
+				"x.gazonk.__defineSetter__",
+				"x.gazonk.__lookupGetter__",
+				"x.gazonk.__lookupSetter__",
+				"x.gazonk.__proto__",
 				"x.gazonk.constructor",
 				"x.gazonk.hasOwnProperty",
 				"x.gazonk.isPrototypeOf",
