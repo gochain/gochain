@@ -236,6 +236,11 @@ func (c *Clique) verifyHeaders(chain consensus.ChainReader, headers []*types.Hea
 	go func() {
 		defer close(results)
 		for i, header := range headers {
+			select {
+			case <-abort:
+				return
+			default:
+			}
 			parents := headers[:i]
 			var err error
 			for _, fn := range verify {
@@ -245,6 +250,12 @@ func (c *Clique) verifyHeaders(chain consensus.ChainReader, headers []*types.Hea
 				}
 			}
 
+			// Prioritize abort over the buffered results channel.
+			select {
+			case <-abort:
+				return
+			default:
+			}
 			select {
 			case <-abort:
 				return
