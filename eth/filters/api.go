@@ -397,7 +397,7 @@ func (api *PublicFilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([
 		if begin >= 0 && end >= 0 && begin > end {
 			return returnLogs(nil), nil
 		}
-		if err := api.checkLogRange(begin, end); err != nil {
+		if err := api.checkLogRange(ctx, begin, end); err != nil {
 			return nil, err
 		}
 		// Construct the range filter
@@ -455,25 +455,7 @@ func (api *PublicFilterAPI) GetFilterLogs(ctx context.Context, id rpc.ID) ([]*ty
 		if f.crit.ToBlock != nil {
 			end = f.crit.ToBlock.Int64()
 		}
-		if begin < 0 || end < 0 {
-			header, err := api.backend.HeaderByNumber(ctx, rpc.LatestBlockNumber)
-			if err != nil {
-				return nil, err
-			}
-			if header != nil {
-				head := header.Number.Int64()
-				if begin < 0 {
-					begin = head
-				}
-				if end < 0 {
-					end = head
-				}
-			}
-		}
-		if begin >= 0 && end >= 0 && begin > end {
-			return returnLogs(nil), nil
-		}
-		if err := api.checkLogRange(begin, end); err != nil {
+		if err := api.checkLogRange(ctx, begin, end); err != nil {
 			return nil, err
 		}
 		// Construct the range filter
@@ -487,12 +469,31 @@ func (api *PublicFilterAPI) GetFilterLogs(ctx context.Context, id rpc.ID) ([]*ty
 	return returnLogs(logs), nil
 }
 
-func (api *PublicFilterAPI) checkLogRange(begin, end int64) error {
-	if api.logQueryLimit == 0 || begin < 0 || end < begin {
+func (api *PublicFilterAPI) checkLogRange(ctx context.Context, begin, end int64) error {
+	if api.logQueryLimit == 0 {
 		return nil
 	}
-	if uint64(end-begin) >= api.logQueryLimit {
-		return fmt.Errorf("requested block range (%d) exceeds limit (%d)", uint64(end-begin)+1, api.logQueryLimit)
+	checkBegin, checkEnd := begin, end
+	if checkBegin < 0 || checkEnd < 0 {
+		header, err := api.backend.HeaderByNumber(ctx, rpc.LatestBlockNumber)
+		if err != nil {
+			return err
+		}
+		if header != nil {
+			head := header.Number.Int64()
+			if checkBegin < 0 {
+				checkBegin = head
+			}
+			if checkEnd < 0 {
+				checkEnd = head
+			}
+		}
+	}
+	if checkBegin < 0 || checkEnd < checkBegin {
+		return nil
+	}
+	if uint64(checkEnd-checkBegin) >= api.logQueryLimit {
+		return fmt.Errorf("requested block range (%d) exceeds limit (%d)", uint64(checkEnd-checkBegin)+1, api.logQueryLimit)
 	}
 	return nil
 }

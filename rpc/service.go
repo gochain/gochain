@@ -43,7 +43,8 @@ type serviceRegistry struct {
 }
 
 // setAllowedMethods restricts RPC method invocations to the given exact method names.
-// Passing nil or an empty list clears the restriction.
+// When a "<namespace>_subscribe" method is allowed, the matching "<namespace>_unsubscribe"
+// method is automatically allowed as well. Passing nil or an empty list clears the restriction.
 func (r *serviceRegistry) setAllowedMethods(methods []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -56,6 +57,9 @@ func (r *serviceRegistry) setAllowedMethods(methods []string) {
 		m = strings.TrimSpace(m)
 		if m != "" {
 			allowed[m] = struct{}{}
+			if strings.HasSuffix(m, subscribeMethodSuffix) {
+				allowed[strings.TrimSuffix(m, subscribeMethodSuffix)+unsubscribeMethodSuffix] = struct{}{}
+			}
 		}
 	}
 	if len(allowed) == 0 {

@@ -207,6 +207,36 @@ func TestSegmentSet_ConcurrentAcquireOpensOnce(t *testing.T) {
 	}
 }
 
+func TestSegmentSet_ReleaseAndCloseReopensOnNextAcquire(t *testing.T) {
+	seg := &purgeableSegment{Segment: &mock.Segment{
+		PathFunc:  func() string { return "/path/to/0000" },
+		NameFunc:  func() string { return "0000" },
+		CloseFunc: func() error { return nil },
+	}}
+	ss := ethdb.NewSegmentSet(2)
+	ss.Add(seg)
+
+	s, err := ss.Acquire("0000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss.ReleaseAndClose(s)
+
+	if got := ss.OpenCount(); got != 0 {
+		t.Fatalf("expected OpenCount=0 after ReleaseAndClose, got %d", got)
+	}
+
+	s2, err := ss.Acquire("0000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Release(s2)
+
+	if got := atomic.LoadInt64(&seg.openCalls); got != 2 {
+		t.Fatalf("expected Open() to be called again after ReleaseAndClose, got %d", got)
+	}
+}
+
 // TestTable_ConcurrentFileSegmentReads tests real mmapped FileSegments under
 // heavy concurrent read pressure with a tight MaxOpenSegmentCount to verify
 // lazy startup (0 open at boot), no SIGSEGV on eviction, and bounded open count.

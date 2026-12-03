@@ -307,6 +307,59 @@ func (ss *SegmentSet) Release(s Segment) {
 	ss.mu.Unlock()
 }
 
+// ReleaseAndClose decrements the reference count for a previously acquired segment
+// and ensures it is closed (rather than returned to the idle cache) once its
+// reference count reaches zero. Use this when the caller may have closed or
+// invalidated the segment (e.g. on a failed uncompaction).
+func (ss *SegmentSet) ReleaseAndClose(s Segment) {
+	if s == nil {
+		return
+	}
+
+	ss.mu.Lock()
+	e, ok := ss.bySegment[s]
+	if !ok || e.refs <= 0 {
+		ss.mu.Unlock()
+		return
+	}
+	e.refs--
+	if e.refs > 0 {
+		ss.mu.Unlock()
+		return
+	}
+
+	if e.opened && !e.closing {
+		if e.lruElem != nil {
+			ss.idleLRU.Remove(e.lruElem)
+			e.lruElem = nil
+		}
+		e.opened = false
+		e.closing = true
+		e.closeCh = make(chan struct{})
+		ss.mu.Unlock()
+
+		if err := e.segment.Close(); err != nil {
+			log.Error("Failed to close released segment", "name", e.segment.Name(), "path", e.segment.Path(), "error", err)
+		}
+
+		ss.mu.Lock()
+		e.closing = false
+		close(e.closeCh)
+		ss.openCount--
+		if e.removed {
+			delete(ss.bySegment, e.segment)
+		}
+		ss.cond.Broadcast()
+		ss.mu.Unlock()
+		return
+	}
+	if e.removed && !e.opening && !e.closing {
+		delete(ss.bySegment, e.segment)
+	}
+	ss.cond.Broadcast()
+	ss.mu.Unlock()
+}
+
 func closeOrPurgeSegment(s Segment) {
 	var err error
 	var action string
