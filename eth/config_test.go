@@ -82,3 +82,9 @@ func TestSanitizeMinerSigners(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultRPCTxFeeCap(t *testing.T) {
+	if DefaultConfig.RPCTxFeeCap != 5000 {
+		t.Fatalf("DefaultConfig.RPCTxFeeCap = %v, want 5000", DefaultConfig.RPCTxFeeCap)
+	}
+}

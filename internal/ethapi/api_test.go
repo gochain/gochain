@@ -82,7 +82,7 @@ func newTestBackend(t *testing.T) *testBackend {
 		block:       block,
 		gasCap:      50000000,
 		evmTimeout:  5 * time.Second,
-		txFeeCap:    100,
+		txFeeCap:    5000,
 		poolPending: make(map[common.Address]types.Transactions),
 		poolQueue:   make(map[common.Address]types.Transactions),
 	}
@@ -492,10 +492,22 @@ func TestRPCGasCapAndTxFeeCap(t *testing.T) {
 		t.Fatalf("remainingGas %d exceeded RPCGasCap %d", remainingGas, tb.gasCap)
 	}
 
+	// Verify default 5000 GO RPCTxFeeCap allows 3M-gas contract deploy at 100,000 Gwei (300 GO)
+	// and rejects transactions exceeding 5000 GO (e.g. 60M gas * 100,000 Gwei = 6000 GO).
+	gasPrice100kGwei := new(big.Int).Mul(big.NewInt(100000), big.NewInt(params.Shannon))
+	deployTx := types.NewTransaction(0, gasContract, big.NewInt(0), 3000000, gasPrice100kGwei, nil)
+	if _, err := SubmitTransaction(context.Background(), tb, deployTx); err != nil {
+		t.Fatalf("expected SubmitTransaction to accept 300 GO deploy tx under default cap, got: %v", err)
+	}
+	overCapTx := types.NewTransaction(0, gasContract, big.NewInt(0), 60000000, gasPrice100kGwei, nil)
+	if _, err := SubmitTransaction(context.Background(), tb, overCapTx); err == nil {
+		t.Fatalf("expected SubmitTransaction to reject 6000 GO tx exceeding default 5000 GO cap")
+	}
+
 	// Verify checkTxFee / SubmitTransaction with RPCTxFeeCap
 	tb.txFeeCap = 1.0 // 1 GO max fee
 	// 21000 gas * 100000 Gwei = 2.1 GO > 1.0 GO cap
-	highFeeTx := types.NewTransaction(0, gasContract, big.NewInt(0), 21000, new(big.Int).Mul(big.NewInt(100000), big.NewInt(params.Shannon)), nil)
+	highFeeTx := types.NewTransaction(0, gasContract, big.NewInt(0), 21000, gasPrice100kGwei, nil)
 	if _, err := SubmitTransaction(context.Background(), tb, highFeeTx); err == nil {
 		t.Fatalf("expected SubmitTransaction to reject transaction exceeding RPCTxFeeCap")
 	}
