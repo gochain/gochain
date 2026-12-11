@@ -30,6 +30,6 @@
   },
   "dependencies": {
     "prettier": "^3.10.1",
-    "viem": "^2.58.8"
+    "viem": "^2.58.13"
   }
 }
