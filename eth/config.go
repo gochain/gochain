@@ -49,7 +49,7 @@ var DefaultConfig = Config{
 
 	RPCGasCap:     50000000,
 	RPCEVMTimeout: 5 * time.Second,
-	RPCTxFeeCap:   5000, // 5000 GO
+	RPCTxFeeCap:   50000, // 50000 GO
 }
 
 //go:generate gencodec -type Config -field-override configMarshaling -formats toml -out gen_config.go
