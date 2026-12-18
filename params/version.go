@@ -1,7 +1,7 @@
 package params
 
 const (
-	Version = "5.2.7"
+	Version = "5.2.8"
 )
 
 func VersionWithCommit(gitCommit string) string {
